@@ -105,7 +105,9 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 	}
 
 	dst->fflags = reply.fflags;
-	dst->data = reply.data;
+	/* Modern EVFILT_PROC reports event kinds, without a fork PID or an
+	 * invented exit status. NOTE_EXITSTATUS is rejected at registration. */
+	dst->data = 0;
 
 	if (dst->fflags & NOTE_FORK)
 	{
@@ -179,6 +181,11 @@ evfilt_proc_knote_create(struct filter *filt, struct knote *kn)
 {
     struct epoll_event ev;
 
+    if ((kn->kev.fflags & ~0xe0000000U) || kn->kev.ext[0] || kn->kev.ext[1]) {
+        errno = ENOTSUP;
+        return -1;
+    }
+
     /* Convert the kevent into an epoll_event */
     kn->data.events = EPOLLIN;
     kn->kn_epollfd = filter_epfd(filt);
@@ -193,9 +200,12 @@ evfilt_proc_knote_create(struct filter *filt, struct knote *kn)
 	}
 	else
 	{
-		int ret = _dserver_rpc_kqchan_proc_open_4libkqueue(kn->kev.ident, kn->kev.fflags, &kn->kdata.kn_dupfd);
+		int ret = _dserver_rpc_kqchan_proc_open_4libkqueue(kn->kev.ident, kn->kev.fflags | NOTE_EXIT, &kn->kdata.kn_dupfd);
 		if (ret < 0) {
 			dbg_printf("evproc_create() failed: %d (%s)\n", ret, strerror(-ret));
+            /* The server returns Linux errno. The current open path reports
+             * ESRCH, ENOMEM or an fd/socket error, all with Darwin equivalents. */
+            errno = ret == -3 ? ESRCH : ret == -12 ? ENOMEM : EIO;
 			return -1;
 		}
 
@@ -205,6 +215,10 @@ evfilt_proc_knote_create(struct filter *filt, struct knote *kn)
 	kn->kev.fflags &= ~NOTE_PASSINGFD;
 
     if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_ADD, kn->kdata.kn_dupfd, &ev) < 0) {
+        int saved_error = errno;
+        (void) __close_for_kqueue(kn->kdata.kn_dupfd);
+        kn->kdata.kn_dupfd = -1;
+        errno = saved_error;
         dbg_printf("epoll_ctl(2): %s", strerror(errno));
         return (-1);
     }
@@ -222,7 +236,11 @@ evfilt_proc_knote_modify(struct filter *filt, struct knote *kn,
 	call.header.number = dserver_kqchan_msgnum_proc_modify;
 	call.header.pid = getpid();
 	call.header.tid = THREAD_ID;
-	call.flags = kn->data.events;
+	if ((kev->fflags & ~0xe0000000U) || kev->ext[0] || kev->ext[1]) {
+        errno = ENOTSUP;
+        return -1;
+    }
+    call.flags = kev->fflags | NOTE_EXIT;
 
 	rv = send(kn->kdata.kn_dupfd, &call, sizeof(call), 0);
 	if (rv < 0) {
@@ -244,9 +262,11 @@ evfilt_proc_knote_modify(struct filter *filt, struct knote *kn,
 	if (reply.header.code != 0) {
 		// FIXME: same as in copyout: Linux code but Darwin strerror
 		dbg_printf("evfilt_proc_knote_modify call failed: %d (%s)", -reply.header.code, strerror(-reply.header.code));
+        errno = EIO;
 		return -1;
 	}
 
+    kn->kev.fflags = kev->fflags;
     return 0;
 }
 

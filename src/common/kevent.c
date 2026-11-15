@@ -148,8 +148,9 @@ kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *src)
             kn->kev.flags &= ~EV_VANISHED;
 
             if (filt->kn_create(filt, kn) < 0) {
+                int saved_error = errno;
                 knote_release(kn);
-                errno = EBADF;
+                errno = src->filter == EVFILT_PROC ? saved_error : EBADF;
                 return (-1);
             } 
             knote_insert(filt, kn);
@@ -177,6 +178,12 @@ kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *src)
         kn->kev.flags |= EV_DISABLE;
         rv = filt->kn_disable(filt, kn);
         dbg_printf("kn_disable returned %d", rv);
+    } else if (src->filter == EVFILT_TIMER &&
+               (src->flags & (EV_ADD | EV_ENABLE)) == (EV_ADD | EV_ENABLE)) {
+        /* XNU filt_timertouch applies new parameters before enabling a timer.
+         * Enabling the old note alone would rearm its previous deadline. */
+        kn->kev.udata = src->udata;
+        rv = filt->kn_modify(filt, kn, src);
     } else if (src->flags & EV_ENABLE) {
         kn->kev.flags &= ~EV_DISABLE;
         rv = filt->kn_enable(filt, kn);
@@ -342,7 +349,7 @@ kevent64_impl(int kqfd, const struct kevent64_s *changelist, int nchanges,
     kq = kqueue_lookup(kqfd);
     if (kq == NULL) {
         pthread_mutex_unlock(&kq_mtx);
-        errno = ENOENT;
+        errno = EBADF;
         return (-1);
     }
 

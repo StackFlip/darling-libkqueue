@@ -34,6 +34,10 @@
 
 #include "private.h"
 
+/* Supplied only by the optional real named-workloop adapter. */
+extern int xsim_workloop_get_mach_data(uint64_t *, uint64_t *) __attribute__((weak_import));
+extern void xsim_workloop_set_mach_result(uint64_t, uint64_t) __attribute__((weak_import));
+
 int
 evfilt_machport_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 {
@@ -64,6 +68,7 @@ evfilt_machport_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 	call.header.tid = THREAD_ID;
 	call.default_buffer = (uint64_t)&src->kn_extra_buffer[0];
 	call.default_buffer_size = sizeof(src->kn_extra_buffer);
+	if (xsim_workloop_get_mach_data) (void)xsim_workloop_get_mach_data(&call.default_buffer, &call.default_buffer_size);
 	rv = send(src->kdata.kn_dupfd, &call, sizeof(call), 0);
 	if (rv < 0) {
 		dbg_printf("evfilt_machport_copyout() sending request failed: %d (%s)", errno, strerror(errno));
@@ -101,6 +106,7 @@ evfilt_machport_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 	dst->ext[0] = reply.kev.ext[0];
 	dst->ext[1] = reply.kev.ext[1];
 	dst->fflags = reply.kev.fflags;
+	if (xsim_workloop_set_mach_result) xsim_workloop_set_mach_result(reply.kev.ext[2], reply.kev.ext[3]);
 
 	// TODO: we need to properly support kevent_qos with regards to the data_out argument;
 	//       this is what's supposed to be passed in as the default buffer, not a buffer of our own.

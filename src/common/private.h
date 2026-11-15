@@ -161,6 +161,8 @@ struct kqueue {
 #endif
     RB_ENTRY(kqueue) entries;
     LIST_HEAD(knt2free, knote) kq_tofree;
+    struct kqueue *kq_spawn_next;
+    int kq_spawn_locked;
 };
 
 struct kqueue_vtable {

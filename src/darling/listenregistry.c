@@ -69,3 +69,12 @@ void __darling_kqueue_unregister_listen(int fd)
 
     pthread_mutex_unlock(&registry_mtx);
 }
+
+/* Called only around the internal fork in posix_spawn. */
+void xsim_listen_spawn_prepare(void) { pthread_mutex_lock(&registry_mtx); }
+void xsim_listen_spawn_parent(void) { pthread_mutex_unlock(&registry_mtx); }
+void xsim_listen_spawn_child(void) {
+    pthread_mutex_init(&registry_mtx, NULL);
+    registry_vector = NULL;
+    registry_vector_capacity = registry_vector_size = 0;
+}

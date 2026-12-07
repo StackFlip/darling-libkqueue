@@ -23,6 +23,10 @@
 
 #include "private.h"
 
+#ifndef EVFILT_SOCK
+#define EVFILT_SOCK (-13)
+#endif
+
 extern const struct filter evfilt_read;
 extern const struct filter evfilt_write;
 extern const struct filter evfilt_signal;
@@ -32,6 +36,7 @@ extern const struct filter evfilt_timer;
 extern const struct filter evfilt_user;
 extern const struct filter evfilt_machport;
 extern const struct filter evfilt_fs;
+extern const struct filter evfilt_sock;
 
 static int
 filter_register(struct kqueue *kq, short filter, const struct filter *src)
@@ -106,6 +111,7 @@ filter_register_all(struct kqueue *kq)
     rv += filter_register(kq, EVFILT_USER, &evfilt_user);
     rv += filter_register(kq, EVFILT_MACHPORT, &evfilt_machport);
     rv += filter_register(kq, EVFILT_FS, &evfilt_fs);
+    rv += filter_register(kq, EVFILT_SOCK, &evfilt_sock);
     kq->kq_nfds++;
     if (rv != 0) {
         filter_unregister_all(kq);
@@ -164,18 +170,21 @@ filter_name(short filt)
     const char *fname[EVFILT_SYSCOUNT] = {
         "EVFILT_READ",
         "EVFILT_WRITE",
-        "EVFILT_AIO", 
+        "EVFILT_AIO",
         "EVFILT_VNODE",
         "EVFILT_PROC",
-        "EVFILT_SIGNAL", 
-        "EVFILT_TIMER", 
+        "EVFILT_SIGNAL",
+        "EVFILT_TIMER",
         "EVFILT_MACHPORT",
         "EVFILT_FS",
         "EVFILT_USER",
+        "EVFILT_UNUSED_11",
         "EVFILT_VM",
         "EVFILT_SOCK",
         "EVFILT_MEMORYSTATUS",
         "EVFILT_EXCEPT",
+        "EVFILT_UNUSED_16",
+        "EVFILT_WORKLOOP",
     };
 
     id = ~filt;

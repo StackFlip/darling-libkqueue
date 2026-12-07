@@ -82,6 +82,20 @@ get_one_event(struct inotify_event *dst, int inofd)
     return (0);
 }
 
+#ifdef DARLING
+static int
+linux_err_to_errno(int err)
+{
+    if (err == 36)
+        return ENAMETOOLONG;
+    if (err == 40)
+        return ELOOP;
+    return err;
+}
+#endif
+
+static int delete_watch(struct filter *filt, struct knote *kn);
+
 static int
 add_watch(struct filter *filt, struct knote *kn)
 {
@@ -90,16 +104,19 @@ add_watch(struct filter *filt, struct knote *kn)
     char path[PATH_MAX];
     uint32_t mask;
 
+    if (kn->kdata.kn_inotifyfd >= 0)
+        delete_watch(filt, kn);
+
     /* Convert the fd to a pathname */
     if (linux_fd_to_path(&path[0], sizeof(path), kn->kev.ident) < 0)
         return (-1);
 
     /* Convert the fflags to the inotify mask */
-    mask = IN_CLOSE;
+    mask = 0;
     if (kn->kev.fflags & NOTE_DELETE)
         mask |= IN_ATTRIB | IN_DELETE_SELF;
-    if (kn->kev.fflags & NOTE_WRITE)      
-        mask |= IN_MODIFY | IN_ATTRIB;
+    if (kn->kev.fflags & NOTE_WRITE)
+        mask |= IN_MODIFY | IN_ATTRIB | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO;
     if (kn->kev.fflags & NOTE_EXTEND)
         mask |= IN_MODIFY | IN_ATTRIB;
     if ((kn->kev.fflags & NOTE_ATTRIB) || 
@@ -109,6 +126,8 @@ add_watch(struct filter *filt, struct knote *kn)
         mask |= IN_MOVE_SELF;
     if (kn->kev.flags & EV_ONESHOT)
         mask |= IN_ONESHOT;
+    if (mask == 0)
+        mask = IN_ATTRIB;
 
     /* Create an inotify descriptor */
     ifd = inotify_init();
@@ -117,14 +136,32 @@ add_watch(struct filter *filt, struct knote *kn)
         return (-1);
     }
 
-    /* Add the watch */
+    /* Add the watch using host Linux path (avoiding libsystem_kernel vchroot_expand). */
     dbg_printf("inotify_add_watch(2); inofd=%d, %s, path=%s", 
             ifd, inotify_mask_dump(mask), path);
+#ifdef DARLING
+    int wd = __linux_syscall(254 /* __NR_inotify_add_watch */, (long)ifd, (long)path, (long)mask, 0L, 0L, 0L);
+    if (wd == -ENOENT) {
+        char proc_fd[64];
+        int pn = snprintf(proc_fd, sizeof(proc_fd), "/proc/self/fd/%d", (int)kn->kev.ident);
+        if (pn > 0 && (size_t)pn < sizeof(proc_fd)) {
+            wd = __linux_syscall(254 /* __NR_inotify_add_watch */, (long)ifd, (long)proc_fd, (long)mask, 0L, 0L, 0L);
+        }
+    }
+    if (wd < 0) {
+        errno = linux_err_to_errno(-wd);
+        kn->kev.data = -1;
+        dbg_perror("inotify_add_watch(2)");
+        goto errout;
+    }
+    kn->kev.data = wd;
+#else
     kn->kev.data = inotify_add_watch(ifd, path, mask);
     if (kn->kev.data < 0) {
         dbg_perror("inotify_add_watch(2)");
         goto errout;
     }
+#endif
 
     /* Add the inotify fd to the epoll set */
     memset(&ev, 0, sizeof(ev));
@@ -149,17 +186,20 @@ static int
 delete_watch(struct filter *filt, struct knote *kn)
 {
     int ifd = kn->kdata.kn_inotifyfd;
+    int rv = 0;
 
     if (ifd < 0)
         return (0);
     if (epoll_ctl(filter_epfd(filt), EPOLL_CTL_DEL, ifd, NULL) < 0) {
-        dbg_perror("epoll_ctl(2)");
-        return (-1);
+        if (errno != ENOENT && errno != EBADF) {
+            dbg_perror("epoll_ctl(2)");
+            rv = -1;
+        }
     }
     (void) __close_for_kqueue(ifd);
     kn->kdata.kn_inotifyfd = -1;
 
-    return (0);
+    return (rv);
 }
 
 int
@@ -178,18 +218,9 @@ evfilt_vnode_copyout(struct kevent64_s *dst, struct knote *src, void *ptr UNUSED
         return (0);
     }
 
-    /* Check if the watched file has been closed, and 
-       XXX-this may not exactly match the kevent() behavior if multiple file de
-scriptors reference the same file.
-    */
-    if (evt->mask & IN_CLOSE_WRITE || evt->mask & IN_CLOSE_NOWRITE) {
-        src->kn_flags |= EV_ONESHOT; /* KLUDGE: causes the knote to be deleted */
-        dst->filter = EVFILT_DROP_POSTPROCESS; /* KLUDGE: causes the event to be discarded */
-        return (0);
-    }
-
     kevent_int_to_64(&src->kev, dst);
     dst->data = 0;
+    dst->fflags = 0;
 
     /* No error checking because fstat(2) should rarely fail */
     //FIXME: EINTR
@@ -209,7 +240,8 @@ scriptors reference the same file.
        src->data.vnode.size = sb.st_size;
     }
 
-    if (evt->mask & IN_MODIFY && src->kev.fflags & NOTE_WRITE) 
+    if ((evt->mask & (IN_MODIFY | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO))
+        && (src->kev.fflags & NOTE_WRITE))
         dst->fflags |= NOTE_WRITE;
     if (evt->mask & IN_ATTRIB && src->kev.fflags & NOTE_ATTRIB) 
         dst->fflags |= NOTE_ATTRIB;
@@ -218,14 +250,8 @@ scriptors reference the same file.
     if (evt->mask & IN_DELETE_SELF && src->kev.fflags & NOTE_DELETE) 
         dst->fflags |= NOTE_DELETE;
 
-    if (evt->mask & IN_MODIFY && src->kev.fflags & NOTE_WRITE) 
-        dst->fflags |= NOTE_WRITE;
-    if (evt->mask & IN_ATTRIB && src->kev.fflags & NOTE_ATTRIB) 
-        dst->fflags |= NOTE_ATTRIB;
-    if (evt->mask & IN_MOVE_SELF && src->kev.fflags & NOTE_RENAME) 
-        dst->fflags |= NOTE_RENAME;
-    if (evt->mask & IN_DELETE_SELF && src->kev.fflags & NOTE_DELETE) 
-        dst->fflags |= NOTE_DELETE;
+    if (dst->fflags == 0)
+        dst->filter = EVFILT_DROP;
 
     return (0);
 }
@@ -235,6 +261,8 @@ evfilt_vnode_knote_create(struct filter *filt, struct knote *kn)
 {
     struct stat sb;
 
+    /* knote_new() zero-initializes kdata (fd 0 is stdin); mark unset before fstat/add_watch. */
+    kn->kdata.kn_inotifyfd = -1;
     if (fstat(kn->kev.ident, &sb) < 0) {
         dbg_puts("fstat failed");
         return (-1);
@@ -250,10 +278,15 @@ int
 evfilt_vnode_knote_modify(struct filter *filt, struct knote *kn, 
         const struct kevent64_s *kev)
 {
-    (void)filt;
-    (void)kn;
-    (void)kev;
-    return (-1); /* FIXME - STUB */
+    delete_watch(filt, kn);
+    kn->kev.fflags = kev->fflags;
+    kn->kev.flags = kev->flags;
+#ifdef EV_VANISHED
+    kn->kev.flags &= ~EV_VANISHED;
+#endif
+    if (kn->kev.flags & EV_DISABLE)
+        return (0);
+    return (add_watch(filt, kn));
 }
 
 int

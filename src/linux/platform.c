@@ -17,10 +17,10 @@
 # define _GNU_SOURCE
 # include <poll.h>
 #include <pthread.h>
-#include "../common/private.h"
+#include "private.h"
 
 #ifdef DARLING
-#include "../darling/listenregistry.h"
+#include "darling/listenregistry.h"
 #endif
 
 /*
@@ -430,18 +430,51 @@ epoll_update(int op, struct filter *filt, struct knote *kn, struct epoll_event *
     return (0);
 }
 
+#ifdef DARLING
+static int
+linux_err_to_errno(int err)
+{
+    if (err == 36)
+        return ENAMETOOLONG;
+    if (err == 40)
+        return ELOOP;
+    return err;
+}
+#endif
+
 /*
- * Given a file descriptor, return the path to the file it refers to.
+ * Given a file descriptor, return the host Linux path to the file it refers to.
+ * Using Darwin's readlink("/proc/<getpid()>/fd/<fd>") goes through vchroot
+ * and namespace PID translation and fails because /proc is absent there.
  */
 int
 linux_fd_to_path(char *buf, size_t bufsz, int fd)
 {
-    char path[1024];    //TODO: Maxpathlen, etc.
+    char path[64];
 
-    if (snprintf(&path[0], sizeof(path), "/proc/%d/fd/%d", getpid(), fd) < 0)
+    if (buf == NULL || bufsz < 2 || fd < 0) {
+        errno = EINVAL;
         return (-1);
-
+    }
+    int n = snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    if (n < 0 || (size_t)n >= sizeof(path)) {
+        errno = EINVAL;
+        return (-1);
+    }
     memset(buf, 0, bufsz);
-    return (readlink(path, buf, bufsz));
+#ifdef DARLING
+    int r = __linux_syscall(89 /* __NR_readlink */, (long)path, (long)buf, (long)(bufsz - 1), 0L, 0L, 0L);
+    if (r < 0) {
+        errno = linux_err_to_errno(-r);
+        return (-1);
+    }
+    buf[r] = '\0';
+    return (r);
+#else
+    ssize_t r = readlink(path, buf, bufsz - 1);
+    if (r < 0)
+        return (-1);
+    buf[r] = '\0';
+    return ((int)r);
+#endif
 }
-

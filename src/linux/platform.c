@@ -20,7 +20,9 @@
 #include "private.h"
 
 #ifdef DARLING
-#include "darling/listenregistry.h"
+#include "../darling/listenregistry.h"
+#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <sys/param.h>
 #endif
 
 /*
@@ -42,7 +44,8 @@ const struct kqueue_vtable kqops = {
     linux_eventfd_close,
     linux_eventfd_raise,
     linux_eventfd_lower,
-    linux_eventfd_descriptor
+    linux_eventfd_descriptor,
+    linux_kqueue_atfork
 };
 
 static void tls_setup(void)
@@ -93,8 +96,25 @@ linux_kqueue_init(struct kqueue *kq)
 void
 linux_kqueue_free(struct kqueue *kq UNUSED)
 {
-    __close_for_kqueue(kq->kq_id);
+    /* -1 after linux_kqueue_atfork() */
+    if (kq->kq_id >= 0)
+        __close_for_kqueue(kq->kq_id);
     // abort();//FIXME
+}
+
+void
+linux_kqueue_atfork(struct kqueue *kq)
+{
+    /*
+     * A forked child inherits the epoll descriptor, but it refers to the
+     * same epoll instance as the parent's. Removing the knotes from it while
+     * the child frees the kqueue would remove them from the parent's kqueue
+     * too, and the parent would stop receiving their events. Drop the
+     * child's reference to the instance instead; the deletes that follow
+     * then leave it untouched.
+     */
+    (void) __close_for_kqueue(kq->kq_id);
+    kq->kq_id = -1;
 }
 
 static int
@@ -204,6 +224,15 @@ linux_kevent_copyout(struct kqueue *kq, int nready,
         ev = &epevt_get()[i];
         kn = (struct knote *) ev->data.ptr;
         event = eventlist;
+        /*
+         * The knote may have been deleted or disabled by another thread
+         * after epoll_wait() returned it. Such a knote must not be
+         * delivered (the caller may already have freed its udata).
+         */
+        if ((kn->kn_flags & KNFL_KNOTE_DELETED) || (kn->kev.flags & EV_DISABLE)) {
+            nret--;
+            continue;
+        }
         if (kn->kev.filter == 0) {
             dbg_puts("kevent copyout for zero filter, discarding!");
             nret--;
@@ -463,7 +492,7 @@ linux_fd_to_path(char *buf, size_t bufsz, int fd)
     }
     memset(buf, 0, bufsz);
 #ifdef DARLING
-    int r = __linux_syscall(89 /* __NR_readlink */, (long)path, (long)buf, (long)(bufsz - 1), 0L, 0L, 0L);
+    int r = __linux_syscall(__NR_readlinkat, -100L /* AT_FDCWD */, (long)path, (long)buf, (long)(bufsz - 1), 0L, 0L);
     if (r < 0) {
         errno = linux_err_to_errno(-r);
         return (-1);

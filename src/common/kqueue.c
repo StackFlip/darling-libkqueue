@@ -60,6 +60,8 @@ get_fd_limit(void)
         dbg_perror("getrlimit(2)");
         return (65536);
     } else {
+        if (rlim.rlim_max > 65536)
+            return (65536);
         return (rlim.rlim_max);
     }
 #endif
@@ -117,6 +119,11 @@ kqueue_cmp(struct kqueue *a, struct kqueue *b)
 void kqueue_cleanup(struct kqueue* kq)
 {
     struct knote *next, *tmp;
+
+    /* A waiter may still hold a pointer to a knote on this list */
+    if (kq->kq_waiters != 0)
+        return;
+
     for (next = kq->kq_tofree.lh_first; next != NULL; next = tmp)
     {
         tmp = next->kn_entries2free.le_next;
@@ -139,6 +146,7 @@ kqueue_free(struct kqueue *kq)
 	// XXX: we should be doing this more efficiently (i.e. without walking through all open kqueues)
 	map_foreach(kqmap, kqueue_free_cb, kq);
     filter_unregister_all(kq);
+    kqueue_cleanup(kq);
     kqops.kqueue_free(kq);
     free(kq);
 }
@@ -223,18 +231,7 @@ kqueue_closed_fd(int fd)
 	if (kqmap == NULL)
 		return;
 
-	struct kevent64_s ev[3];
-
-	ev[0].ident = fd;
-	ev[0].flags = EV_DELETE | EV_RECEIPT;
-	ev[0].filter = EVFILT_READ;
-	ev[1].ident = fd;
-	ev[1].flags = EV_DELETE | EV_RECEIPT;
-	ev[1].filter = EVFILT_WRITE;
-	ev[2].ident = fd;
-	ev[2].flags = EV_DELETE | EV_RECEIPT;
-	ev[2].filter = EVFILT_SOCK;
-
+	struct filter* filt;
 	// we know it's not a kqueue FD (since kqueue_close() takes care of those),
 	// but it could be a fd inside a kqueue. Since we're creating duplicates of all fd's,
 	// we now have to walk through all known kqueues and remove the fd from them.
@@ -260,11 +257,16 @@ kqueue_closed_fd(int fd)
 	for (size_t i = 0; i < context.kq_count; ++i) {
 		struct kqueue* kq = context.kqs_to_check[i];
 
+		struct filter* filt;
+
 		kqueue_lock(kq);
-		// we don't care whether these operations succeed or not
-		kevent_copyin_one(kq, &ev[0]);
-		kevent_copyin_one(kq, &ev[1]);
-		kevent_copyin_one(kq, &ev[2]);
+		// drop every registration of the fd, including udata-specific ones
+		if (filter_lookup(&filt, kq, EVFILT_READ) == 0)
+			knote_delete_ident(filt, fd);
+		if (filter_lookup(&filt, kq, EVFILT_WRITE) == 0)
+			knote_delete_ident(filt, fd);
+		if (filter_lookup(&filt, kq, EVFILT_SOCK) == 0)
+			knote_delete_ident(filt, fd);
 		kqueue_unlock(kq);
 	}
 
@@ -317,16 +319,27 @@ static void _kqueue_close_atfork_cb(int kqfd, void* kqptr, void* private)
 
     // Mutexes are not valid after a fork, reset it to unlocked state
     tracing_mutex_init(&kq->kq_mtx, NULL);
+    // The threads that were waiting on it do not exist in the child
+    kq->kq_waiters = 0;
+
+    // The kernel objects backing the kqueue are shared with the parent,
+    // which keeps using them. Detach from them before the teardown below,
+    // so that it releases only the child's copies.
+    if (kqops.kqueue_atfork != NULL)
+        kqops.kqueue_atfork(kq);
 
     kqueue_delref(kq);
 }
 
 void VISIBLE kqueue_atfork(void)
 {
+    // Mutexes are not valid after a fork, reset it to unlocked state
+    pthread_mutex_init(&kq_mtx, NULL);
+#ifdef DARLING
+    __darling_kqueue_listenregistry_atfork();
+#endif
     if (kqmap != NULL)
     {
-        // Mutexes are not valid after a fork, reset it to unlocked state
-        pthread_mutex_init(&kq_mtx, NULL);
         map_foreach(kqmap, _kqueue_close_atfork_cb, NULL);
     }
 }
@@ -413,6 +426,67 @@ FILE* debug_file()
 {
 	pthread_once(&debug_file_once_token, init_debug_file);
 	return debug_file_actual_file;
+}
+
+/* posix_spawn children proceed directly to fd-actions and exec/_exit; no
+ * client atfork callback runs. Quiesce map and note mutation before the real
+ * fork. Child cleanup closes only its descriptor copies, never modifies the
+ * shared epoll registrations or sends requests on a parent's Mach channel.
+ * The child-only metadata pages are reclaimed by that exec/_exit. */
+extern void xsim_listen_spawn_prepare(void);
+extern void xsim_listen_spawn_parent(void);
+extern void xsim_listen_spawn_child(void);
+static struct kqueue *spawn_queues;
+static void spawn_lock_queue(int fd, void *pointer, void *unused) {
+    (void)fd;
+    (void)unused;
+    struct kqueue *kq = pointer;
+    if (kq->kq_spawn_locked) return;
+    kqueue_lock(kq);
+    kq->kq_spawn_locked = 1;
+    kq->kq_spawn_next = spawn_queues;
+    spawn_queues = kq;
+}
+void VISIBLE xsim_kqueue_spawn_prepare(void) {
+    pthread_mutex_lock(&kq_mtx);
+    spawn_queues = NULL;
+    if (kqmap) map_foreach(kqmap, spawn_lock_queue, NULL);
+    xsim_listen_spawn_prepare();
+}
+void VISIBLE xsim_kqueue_spawn_parent(void) {
+    xsim_listen_spawn_parent();
+    while (spawn_queues) {
+        struct kqueue *kq = spawn_queues;
+        spawn_queues = kq->kq_spawn_next;
+        kq->kq_spawn_locked = 0;
+        kq->kq_spawn_next = NULL;
+        kqueue_unlock(kq);
+    }
+    pthread_mutex_unlock(&kq_mtx);
+}
+static void spawn_close_alias(int fd, void *pointer, void *unused) {
+    (void)pointer;
+    (void)unused;
+    __close_for_kqueue(fd);
+}
+static void spawn_close_notes(struct knote *kn) {
+    if (!kn) return;
+    spawn_close_notes(RB_LEFT(kn, kn_entries));
+    spawn_close_notes(RB_RIGHT(kn, kn_entries));
+    if (kn->kdata.kn_dupfd >= 0) __close_for_kqueue(kn->kdata.kn_dupfd);
+}
+void VISIBLE xsim_kqueue_spawn_child(void) {
+    if (kqmap) map_foreach(kqmap, spawn_close_alias, NULL);
+    for (struct kqueue *kq = spawn_queues; kq; kq = kq->kq_spawn_next) {
+        for (int i = 0; i < EVFILT_SYSCOUNT; ++i) {
+            spawn_close_notes(RB_ROOT(&kq->kq_filt[i].kf_knote));
+        }
+    }
+    kqmap = NULL;
+    kq_is_initialized = (pthread_once_t)PTHREAD_ONCE_INIT;
+    spawn_queues = NULL;
+    pthread_mutex_init(&kq_mtx, NULL);
+    xsim_listen_spawn_child();
 }
 
 /* posix_spawn children proceed directly to fd-actions and exec/_exit; no

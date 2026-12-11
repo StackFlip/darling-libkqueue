@@ -78,7 +78,8 @@ extern long int syscall (long int __sysno, ...);
         int kn_inotifyfd; \
         int kn_eventfd; \
         int kn_dupfd; \
-    } kdata
+    } kdata; \
+    int kn_sigeventfd; /* EVFILT_SIGNAL: counts signals taken by a handler */
 
 /*
  * Additional members of struct kqueue
@@ -89,6 +90,7 @@ extern long int syscall (long int __sysno, ...);
 
 int     linux_kqueue_init(struct kqueue *);
 void    linux_kqueue_free(struct kqueue *);
+void    linux_kqueue_atfork(struct kqueue *);
 
 int     linux_kevent_wait(struct kqueue *, int, const struct timespec *);
 int     linux_kevent_copyout(struct kqueue *, int, struct kevent64_s *, int);

@@ -124,10 +124,13 @@ evfilt_read_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
         dst->data = 1;
     } else {
         /* On return, data contains the number of bytes of protocol
-           data available to read. FIONREAD takes an int (32-bit);
+           data available to read. FIONREAD stores an int, while
+           dst->data is 64 bits wide and still holds the data given at
+           registration, so read the count into an int first.
            eventfd (such as necp_open) returns ENOTTY/EINVAL/EOPNOTSUPP.
          */
-        int avail = 0;
+        int avail;
+
         if (ioctl((int)dst->ident, FIONREAD, &avail) < 0) {
             if (errno == ENOTTY || errno == EINVAL || errno == EOPNOTSUPP || errno == ENOTSUP) {
                 dst->data = (ev->events & EPOLLIN) ? 1 : 0;
@@ -221,6 +224,11 @@ evfilt_read_knote_modify(struct filter *filt, struct knote *kn,
         kn->data.events |= EPOLLONESHOT;
     if (kn->kev.flags & EV_CLEAR)
         kn->data.events |= EPOLLET;
+
+    /* A disabled registration is absent from epoll. Its enable callback
+     * will add it after the update has been applied. */
+    if (kn->kev.flags & EV_DISABLE)
+        return (0);
 
     memset(&ev, 0, sizeof(ev));
     ev.events = kn->data.events;

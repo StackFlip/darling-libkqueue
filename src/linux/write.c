@@ -30,6 +30,9 @@
 #include <unistd.h>
 
 #include <darling/emulation/linux_premigration/ext/for-libkqueue.h>
+#ifdef DARLING
+#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#endif
 
 #include "private.h"
 
@@ -37,10 +40,10 @@
 #define EVFILT_SOCK (-13)
 #endif
 
-/* Explicit x86_64 Linux syscall numbers and constants for __linux_syscall. */
-#define XSIM_LINUX_NR_IOCTL         16L
-#define XSIM_LINUX_NR_GETPEERNAME   52L
-#define XSIM_LINUX_NR_GETSOCKOPT    55L
+/* Architecture-aware Linux syscall numbers and constants for __linux_syscall. */
+#define XSIM_LINUX_NR_IOCTL         __NR_ioctl
+#define XSIM_LINUX_NR_GETPEERNAME   __NR_getpeername
+#define XSIM_LINUX_NR_GETSOCKOPT    __NR_getsockopt
 #define XSIM_LINUX_SOL_SOCKET       1L
 #define XSIM_LINUX_SO_SNDBUF        7L
 #define XSIM_LINUX_IPPROTO_TCP      6L
@@ -194,6 +197,10 @@ evfilt_socket_knote_modify(struct filter *filt, struct knote *kn,
     if (kn->kev.flags & EV_CLEAR)
         kn->data.events |= EPOLLET;
     kn->kn_epollfd = filter_epfd(filt);
+
+    /* Disabled registrations are added by the enable callback, not MOD. */
+    if (kn->kev.flags & EV_DISABLE)
+        return (0);
 
     memset(&ev, 0, sizeof(ev));
     ev.events = kn->data.events;

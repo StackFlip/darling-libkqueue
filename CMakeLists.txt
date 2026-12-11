@@ -28,10 +28,10 @@ if (DARLING)
 	
 	# For epoll
 	include_directories("${CMAKE_SOURCE_DIR}/src/external/xnu/darling/src/libsystem_kernel/emulation/include/linux_premigration/ext")
-	set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -nostdinc -DHAVE_SYS_EVENTFD_H -DHAVE_SYS_SIGNALFD_H -DHAVE_SYS_TIMERFD_H -ggdb -O0")
+	set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -nostdinc -DHAVE_SYS_EVENTFD_H -DHAVE_SYS_SIGNALFD_H -DHAVE_SYS_TIMERFD_H -DXSIM_WORKLOOP_DATA -O2")
 
 	#add_definitions(-DKERNEL_PRIVATE)
-	#add_definitions(-Dkqueue=kqueue_impl -Dkevent=kevent_impl -Dkevent64=kevent64_impl)
+	add_definitions(-Dkqueue=kqueue_impl -Dkevent=kevent_impl -Dkevent64=kevent64_impl)
 	#add_definitions(-Dclose=__close_for_kqueue)
 endif (DARLING)
 
@@ -121,13 +121,8 @@ if (DARLING)
 endif (DARLING)
 
 if(STATIC_KQUEUE)
-	set(stock_sources)
-    foreach(source ${SRC})
-        file(RELATIVE_PATH relative ${CMAKE_CURRENT_SOURCE_DIR} ${source})
-        list(APPEND stock_sources ${CMAKE_CURRENT_SOURCE_DIR}/xsim-stock/${relative})
-    endforeach()
-    add_darling_object_library(kqueue ${stock_sources} ${INCL})
-    target_include_directories(kqueue BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/xsim-stock/src/common)
+    add_darling_object_library(kqueue ${SRC} ${INCL})
+    target_include_directories(kqueue BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/common)
 	make_fat(kqueue)
 else()
     add_library(kqueue SHARED ${SRC} ${INCL})

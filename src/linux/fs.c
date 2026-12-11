@@ -15,6 +15,9 @@
  */
 
 #include "private.h"
+#ifdef DARLING
+#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#endif
 #ifdef __APPLE__
 #include <sys/mount.h>
 #endif
@@ -55,7 +58,7 @@ evfilt_fs_knote_create(struct filter *filt, struct knote *kn)
 
 #ifdef DARLING
     /* Bypass Darling vchroot_expand: /proc/mounts lives on the host Linux procfs. */
-    int fd = __linux_syscall(257 /* __NR_openat */, -100L /* AT_FDCWD */,
+    int fd = __linux_syscall(__NR_openat, -100L /* AT_FDCWD */,
             (long)"/proc/mounts", 0x80000L /* O_RDONLY | O_CLOEXEC */, 0L, 0L, 0L);
     if (fd < 0) {
         errno = -fd;

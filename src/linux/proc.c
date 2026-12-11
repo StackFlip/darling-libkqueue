@@ -29,8 +29,6 @@
 
 #include "private.h"
 
-#define NOTE_PASSINGFD 0x100000
-
 int
 evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 {
@@ -117,7 +115,7 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 	}
 
 	dst->fflags = reply.fflags;
-	dst->data = reply.data;
+	dst->data = (reply.fflags & (KQ_PROC_NOTE_EXITSTATUS | KQ_PROC_NOTE_FORK)) ? reply.data : 0;
 
 	if (dst->fflags & NOTE_FORK)
 	{
@@ -153,12 +151,15 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 			change.ident = new_pid;
 			change.filter = EVFILT_PROC;
 			change.flags = EV_ADD | EV_ENABLE;
-			change.fflags = src->kev.fflags | NOTE_PASSINGFD;
+			change.fflags = src->kev.fflags & ~KQ_PROC_NOTE_PASSINGFD;
 			change.data = 0;
-			change.ext[0] = fd;
-			
-			if (kevent_copyin_one(kq, &change) == -1)
+			change.ext[0] = 0;
+			change.ext[1] = 0;
+
+			if (kevent_copyin_one_internal(kq, &change, fd) == -1) {
+				(void) __close_for_kqueue(fd);
 				dst->fflags |= NOTE_TRACKERR;
+			}
 		}
 
 		// This happens when we were added with NOTE_TRACK,
@@ -191,6 +192,17 @@ evfilt_proc_knote_create(struct filter *filt, struct knote *kn)
 {
     struct epoll_event ev;
 
+    int has_passing_fd = (kn->kev.fflags & KQ_PROC_NOTE_PASSINGFD) != 0;
+
+    if ((kn->kev.fflags & (KQ_PROC_NOTE_REAP | KQ_PROC_NOTE_SIGNAL)) != 0) {
+        errno = ENOTSUP;
+        return -1;
+    }
+    if (!has_passing_fd && (kn->kev.ext[0] != 0 || kn->kev.ext[1] != 0)) {
+        errno = ENOTSUP;
+        return -1;
+    }
+
     /* Convert the kevent into an epoll_event */
     kn->data.events = EPOLLIN;
     kn->kn_epollfd = filter_epfd(filt);
@@ -199,25 +211,28 @@ evfilt_proc_knote_create(struct filter *filt, struct knote *kn)
     ev.events = kn->data.events;
     ev.data.ptr = kn;
 
-	if (kn->kev.fflags & NOTE_PASSINGFD)
+	if (has_passing_fd)
 	{
-		kn->kdata.kn_dupfd = kn->kev.ext[0];
+		kn->kdata.kn_dupfd = (int) kn->kev.ext[0];
 	}
 	else
 	{
-		int ret = _dserver_rpc_kqchan_proc_open_4libkqueue(kn->kev.ident, kn->kev.fflags | NOTE_EXIT, &kn->kdata.kn_dupfd);
+		uint32_t open_flags = (kn->kev.fflags & KQ_PROC_SUPPORTED_FLAGS) | NOTE_EXIT;
+		int ret = _dserver_rpc_kqchan_proc_open_4libkqueue(kn->kev.ident, open_flags, &kn->kdata.kn_dupfd);
 		if (ret < 0) {
 			dbg_printf("evproc_create() failed: %d (%s)\n", ret, strerror(-ret));
             /* The server returns Linux errno. The current open path reports
              * ESRCH, ENOMEM or an fd/socket error, all with Darwin equivalents. */
-            errno = ret == -3 ? ESRCH : ret == -12 ? ENOMEM : EIO;
+            errno = ret == -3 ? ESRCH : ret == -12 ? ENOMEM : ret == -95 ? ENOTSUP : EIO;
 			return -1;
 		}
 
 		fcntl(kn->kdata.kn_dupfd, F_SETFD, FD_CLOEXEC);
 	}
 
-	kn->kev.fflags &= ~NOTE_PASSINGFD;
+	kn->kev.fflags &= ~KQ_PROC_NOTE_PASSINGFD;
+	kn->kev.ext[0] = 0;
+	kn->kev.ext[1] = 0;
 
     if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_ADD, kn->kdata.kn_dupfd, &ev) < 0) {
         int saved_error = errno;
@@ -236,12 +251,21 @@ evfilt_proc_knote_modify(struct filter *filt, struct knote *kn,
 {
 	dserver_kqchan_call_proc_modify_t call;
 	dserver_kqchan_reply_proc_modify_t reply;
+	uint32_t user_fflags;
 	int rv;
+
+	if ((kev->fflags & (KQ_PROC_NOTE_REAP | KQ_PROC_NOTE_SIGNAL)) != 0 ||
+			kev->ext[0] != 0 || kev->ext[1] != 0) {
+		errno = ENOTSUP;
+		return -1;
+	}
+
+	user_fflags = kev->fflags & ~KQ_PROC_NOTE_PASSINGFD;
 
 	call.header.number = dserver_kqchan_msgnum_proc_modify;
 	call.header.pid = getpid();
 	call.header.tid = THREAD_ID;
-	call.flags = kev->fflags | NOTE_EXIT;
+	call.flags = (user_fflags & KQ_PROC_SUPPORTED_FLAGS) | NOTE_EXIT;
 
 	rv = send(kn->kdata.kn_dupfd, &call, sizeof(call), 0);
 	if (rv < 0) {
@@ -263,11 +287,11 @@ evfilt_proc_knote_modify(struct filter *filt, struct knote *kn,
 	if (reply.header.code != 0) {
 		// FIXME: same as in copyout: Linux code but Darwin strerror
 		dbg_printf("evfilt_proc_knote_modify call failed: %d (%s)", -reply.header.code, strerror(-reply.header.code));
-        errno = EIO;
+        errno = reply.header.code == -95 ? ENOTSUP : reply.header.code == -22 ? EINVAL : EIO;
 		return -1;
 	}
 
-    kn->kev.fflags = kev->fflags;
+    kn->kev.fflags = user_fflags;
     return 0;
 }
 

@@ -203,7 +203,20 @@ extern const struct kqueue_vtable kqops;
 #define kqueue_lock(kq)     tracing_mutex_lock(&(kq)->kq_mtx)
 #define kqueue_unlock(kq)   tracing_mutex_unlock(&(kq)->kq_mtx)
 
+#define KQ_PROC_NOTE_PASSINGFD   0x00100000U
+#define KQ_PROC_NOTE_EXIT        0x80000000U
+#define KQ_PROC_NOTE_FORK        0x40000000U
+#define KQ_PROC_NOTE_EXEC        0x20000000U
+#define KQ_PROC_NOTE_REAP        0x10000000U
+#define KQ_PROC_NOTE_SIGNAL      0x08000000U
+#define KQ_PROC_NOTE_EXITSTATUS  0x04000000U
+#define KQ_PROC_NOTE_EXIT_DETAIL 0x02000000U
+#define KQ_PROC_NOTE_TRACK       0x00000001U
+#define KQ_PROC_SUPPORTED_FLAGS  (KQ_PROC_NOTE_EXIT | KQ_PROC_NOTE_FORK | KQ_PROC_NOTE_EXEC | \
+                                  KQ_PROC_NOTE_EXITSTATUS | KQ_PROC_NOTE_EXIT_DETAIL | KQ_PROC_NOTE_TRACK)
+
 int kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *src);
+int kevent_copyin_one_internal(struct kqueue *kq, const struct kevent64_s *src, int internal_proc_fd);
 
 /*
  * knote internal API

@@ -116,11 +116,33 @@ kevent_dump(const struct kevent64_s *kev)
 }
 
 int
-kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *src)
+kevent_copyin_one_internal(struct kqueue *kq, const struct kevent64_s *src, int internal_proc_fd)
 {
     struct knote  *kn = NULL;
     struct filter *filt;
+    struct kevent64_s sanitized_src;
     int rv = 0;
+
+    if (src->filter == EVFILT_PROC) {
+        sanitized_src = *src;
+        if (internal_proc_fd >= 0) {
+            sanitized_src.fflags |= KQ_PROC_NOTE_PASSINGFD;
+            sanitized_src.ext[0] = (uint64_t) internal_proc_fd;
+            sanitized_src.ext[1] = 0;
+        } else {
+            if (sanitized_src.ext[0] != 0 || sanitized_src.ext[1] != 0) {
+                errno = ENOTSUP;
+                return (-1);
+            }
+            sanitized_src.fflags &= ~KQ_PROC_NOTE_PASSINGFD;
+            if ((sanitized_src.fflags & (KQ_PROC_NOTE_REAP | KQ_PROC_NOTE_SIGNAL)) != 0 &&
+                    !(sanitized_src.flags & EV_DELETE)) {
+                errno = ENOTSUP;
+                return (-1);
+            }
+        }
+        src = &sanitized_src;
+    }
 
     if (filter_lookup(&filt, kq, src->filter) < 0) 
         return (-1);
@@ -230,6 +252,12 @@ kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *src)
     }
 
     return (rv);
+}
+
+int
+kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *src)
+{
+    return (kevent_copyin_one_internal(kq, src, -1));
 }
 
 /** @return number of events added to the eventlist */

@@ -117,9 +117,7 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 	}
 
 	dst->fflags = reply.fflags;
-	/* Modern EVFILT_PROC reports event kinds, without a fork PID or an
-	 * invented exit status. NOTE_EXITSTATUS is rejected at registration. */
-	dst->data = 0;
+	dst->data = reply.data;
 
 	if (dst->fflags & NOTE_FORK)
 	{
@@ -193,11 +191,6 @@ evfilt_proc_knote_create(struct filter *filt, struct knote *kn)
 {
     struct epoll_event ev;
 
-    if ((kn->kev.fflags & ~0xe0000000U) || kn->kev.ext[0] || kn->kev.ext[1]) {
-        errno = ENOTSUP;
-        return -1;
-    }
-
     /* Convert the kevent into an epoll_event */
     kn->data.events = EPOLLIN;
     kn->kn_epollfd = filter_epfd(filt);
@@ -248,11 +241,7 @@ evfilt_proc_knote_modify(struct filter *filt, struct knote *kn,
 	call.header.number = dserver_kqchan_msgnum_proc_modify;
 	call.header.pid = getpid();
 	call.header.tid = THREAD_ID;
-	if ((kev->fflags & ~0xe0000000U) || kev->ext[0] || kev->ext[1]) {
-        errno = ENOTSUP;
-        return -1;
-    }
-    call.flags = kev->fflags | NOTE_EXIT;
+	call.flags = kev->fflags | NOTE_EXIT;
 
 	rv = send(kn->kdata.kn_dupfd, &call, sizeof(call), 0);
 	if (rv < 0) {

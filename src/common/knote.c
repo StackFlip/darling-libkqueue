@@ -33,12 +33,14 @@ knote_init(void)
 /*
  * EV_UDATA_SPECIFIC asks for a separate registration per udata value.
  * This is supported for EVFILT_READ and EVFILT_WRITE, where every knote
- * already owns its own duplicate of the descriptor in epoll.
+ * already owns its own duplicate of the descriptor in epoll, and for
+ * EVFILT_MEMORYSTATUS, whose knotes own nothing.
  */
 static int
 knote_udata_specific(const struct knote *kn)
 {
-    return ((kn->kev.filter == EVFILT_READ || kn->kev.filter == EVFILT_WRITE)
+    return ((kn->kev.filter == EVFILT_READ || kn->kev.filter == EVFILT_WRITE
+            || kn->kev.filter == EVFILT_MEMORYSTATUS)
             && (kn->kev.flags & EV_UDATA_SPECIFIC));
 }
 
@@ -74,6 +76,8 @@ knote_new(void)
         return (NULL);
 
     res->kn_ref = 1;
+    /* Some filters own no helper descriptor. Zero is a valid descriptor. */
+    res->kdata.kn_dupfd = -1;
 
     return (res);
 }
@@ -135,6 +139,34 @@ knote_delete(struct filter *filt, struct knote *kn)
     knote_release(kn);
 
     return (0);
+}
+
+/* Fork and spawn must never remove a registration from the parent's epoll set.
+ * Timers use pfd. All other helpers, including the single signal channel,
+ * share the kdata union. */
+void
+knote_close_fd_atfork(struct knote *kn)
+{
+    int fd = kn->kev.filter == EVFILT_TIMER ? kn->data.pfd : kn->kdata.kn_dupfd;
+    if (fd >= 0)
+        (void) __close_for_kqueue(fd);
+}
+
+void
+knote_free_all_atfork(struct filter *filt)
+{
+    struct knote *kn;
+
+    /* In a forked child, kq->kq_id still shares the parent's kernel eventpoll
+     * instance. Never call epoll_ctl(EPOLL_CTL_DEL) or acquire kf_knote_mtx
+     * here: only close the child's duplicated helper descriptors and free
+     * child-local memory. */
+    while ((kn = RB_ROOT(&filt->kf_knote)) != NULL) {
+        RB_REMOVE(knt, &filt->kf_knote, kn);
+        knote_close_fd_atfork(kn);
+        free(kn);
+    }
+    pthread_rwlock_init(&filt->kf_knote_mtx, NULL);
 }
 
 struct knote *

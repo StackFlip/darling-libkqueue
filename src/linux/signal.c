@@ -19,7 +19,16 @@ int evfilt_signal_copyout(struct kevent64_s *dst, struct knote *src, void *ptr U
     dserver_kqchan_reply_proc_read_t reply;
     int fd = src->kdata.kn_signalfd;
     kevent_int_to_64(&src->kev, dst);
-    if (recv(fd, &notification, sizeof(notification), 0) != sizeof(notification) ||
+    /* Another waiter may already have drained this notification. */
+    ssize_t n;
+    do {
+        n = recv(fd, &notification, sizeof(notification), MSG_DONTWAIT);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        dst->filter = EVFILT_DROP;
+        return 0;
+    }
+    if (n != sizeof(notification) ||
         notification.header.number != dserver_kqchan_msgnum_notification) {
         errno = EIO; return -1;
     }

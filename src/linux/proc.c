@@ -56,8 +56,18 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 	epoll_event_dump(ev);
 	kevent_int_to_64(&src->kev, dst);
 
-	// first, read the notification
-	rv = recv(src->kdata.kn_dupfd, &notification, sizeof(notification), 0);
+	// first, read the notification.
+	// another thread waiting on this kqueue may already have taken the
+	// notification this wakeup was for (see evfilt_machport_copyout());
+	// drop the event then instead of waiting for the next one with the
+	// kqueue locked. the server notifies again after a read if events remain.
+	do {
+		rv = recv(src->kdata.kn_dupfd, &notification, sizeof(notification), MSG_DONTWAIT);
+	} while (rv < 0 && errno == EINTR);
+	if (rv < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+		dst->filter = EVFILT_DROP;
+		return 0;
+	}
 	if (rv <= 0) {
 		dbg_printf("evfilt_proc_copyout() reading notification failed: %d (%s)", errno, strerror(errno));
 		dst->flags |= EV_EOF | EV_ONESHOT;
@@ -119,7 +129,7 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 
 	if (dst->fflags & NOTE_FORK)
 	{
-		if ((dst->flags & NOTE_TRACKERR) == 0 && src->kev.fflags & NOTE_TRACK)
+		if ((dst->fflags & NOTE_TRACKERR) == 0 && src->kev.fflags & NOTE_TRACK)
 		{
 			// The server automatically creates
 			// a new fd for the subprocess if NOTE_TRACK is used.
@@ -136,11 +146,11 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 
 			if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
 				dbg_puts("evfilt_proc_copyout() failed to make new kqchan close-on-exec");
-				close(fd);
+				(void) __close_for_kqueue(fd);
 				return -1;
 			}
 
-			unsigned int new_pid = reply.data & 0xffff;
+			unsigned int new_pid = reply.data & NOTE_PDATAMASK;
 
 			dbg_printf("Received new fd %d for pid %d\n", fd, new_pid);
 
@@ -153,6 +163,7 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 			change.flags = EV_ADD | EV_ENABLE;
 			change.fflags = src->kev.fflags & ~KQ_PROC_NOTE_PASSINGFD;
 			change.data = 0;
+			change.udata = src->kev.udata;
 			change.ext[0] = 0;
 			change.ext[1] = 0;
 
@@ -236,7 +247,9 @@ evfilt_proc_knote_create(struct filter *filt, struct knote *kn)
 
     if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_ADD, kn->kdata.kn_dupfd, &ev) < 0) {
         int saved_error = errno;
-        (void) __close_for_kqueue(kn->kdata.kn_dupfd);
+        /* The tracking caller owns a passed fd until copyin succeeds. */
+        if (!has_passing_fd)
+            (void) __close_for_kqueue(kn->kdata.kn_dupfd);
         kn->kdata.kn_dupfd = -1;
         errno = saved_error;
         dbg_printf("epoll_ctl(2): %s", strerror(errno));

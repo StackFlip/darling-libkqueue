@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <sys/types.h>
 #include <string.h>
+#include <time.h>
 
 #include "private.h"
 
@@ -115,8 +116,9 @@ kevent_dump(const struct kevent64_s *kev)
     return ((const char *) &buf[0]);
 }
 
-int
-kevent_copyin_one_internal(struct kqueue *kq, const struct kevent64_s *src, int internal_proc_fd)
+static int
+kevent_copyin_one_qos(struct kqueue *kq, const struct kevent64_s *src,
+        int32_t qos, int internal_proc_fd)
 {
     struct knote  *kn = NULL;
     struct filter *filt;
@@ -151,6 +153,12 @@ kevent_copyin_one_internal(struct kqueue *kq, const struct kevent64_s *src, int 
 
     kn = knote_lookup(filt, src);
     dbg_printf("knote_lookup: ident %d == %p", (int)src->ident, kn);
+    /* A tracked child channel belongs to a new note only. On collision
+     * the caller closes the passed descriptor, including descriptor zero. */
+    if (kn != NULL && internal_proc_fd >= 0) {
+        errno = EEXIST;
+        return (-1);
+    }
     if (kn == NULL) {
         if (src->flags & EV_ADD) {
             if ((kn = knote_new()) == NULL) {
@@ -158,6 +166,7 @@ kevent_copyin_one_internal(struct kqueue *kq, const struct kevent64_s *src, int 
                 return (-1);
             }
             kevent_64_to_int(src, &kn->kev);
+            kn->kev.qos = qos;
             kn->kev.flags &= ~EV_ENABLE;
             kn->kev.flags |= EV_ADD;//FIXME why?
 			kn->kn_kq = kq;
@@ -212,6 +221,21 @@ kevent_copyin_one_internal(struct kqueue *kq, const struct kevent64_s *src, int 
     if ((src->flags & EV_DELETE) || ((kn->kn_flags & KNFL_DEFER_DELETE) && (src->flags & EV_ENABLE))) {
         rv = knote_delete(filt, kn);
         dbg_printf("knote_delete returned %d", rv);
+        /*
+         * The filter may keep an event that already took a message off its source (a mach port event
+         * the server processed while a thread waited). It is delivered after this deletion, so the
+         * deletion is deferred like one of a disabled knote: EINPROGRESS now, and the event, flagged
+         * EV_DELETE as in xnu, ends the knote. The owner of the udata reclaims it only then.
+         * The knote is not freed before kqueue_cleanup(), so its flags can be read here.
+         */
+        if (rv == 0 && (src->flags & EV_DELETE) && !(src->flags & EV_ENABLE) &&
+                (src->flags & EV_DISPATCH2) == EV_DISPATCH2 &&
+                (kn->kev.flags & EV_DISPATCH2) == EV_DISPATCH2 &&
+                (kn->kn_flags & KNFL_LATE_EVENT)) {
+            kn->kn_flags |= KNFL_LATE_DELETE_ACK;
+            errno = EINPROGRESS;
+            return (-1);
+        }
         return (rv);
     }
 
@@ -227,6 +251,8 @@ kevent_copyin_one_internal(struct kqueue *kq, const struct kevent64_s *src, int 
         dbg_printf("kn_modify returned %d", rv);
         if (rv < 0)
             return (rv);
+        if (qos)
+            kn->kev.qos = qos;
         /* Filter updates may copy flags. Preserve the actual registration
          * state until the transition below has reached the backend. */
         if (was_disabled)
@@ -257,13 +283,20 @@ kevent_copyin_one_internal(struct kqueue *kq, const struct kevent64_s *src, int 
 int
 kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *src)
 {
-    return (kevent_copyin_one_internal(kq, src, -1));
+    return kevent_copyin_one_qos(kq, src, 0, -1);
+}
+
+int
+kevent_copyin_one_internal(struct kqueue *kq, const struct kevent64_s *src, int internal_proc_fd)
+{
+    return kevent_copyin_one_qos(kq, src, 0, internal_proc_fd);
 }
 
 /** @return number of events added to the eventlist */
 static int
 kevent_copyin(struct kqueue *kq, const struct kevent64_s *src, int nchanges,
-        struct kevent64_s *eventlist, int nevents)
+        struct kevent64_s *eventlist, int nevents,
+        const struct kevent_qos_s *change_qos, struct kevent_qos_s *event_qos)
 {
     int status, nret;
 
@@ -271,8 +304,20 @@ kevent_copyin(struct kqueue *kq, const struct kevent64_s *src, int nchanges,
 
     /* TODO: refactor, this has become convoluted to support EV_RECEIPT */
     for (nret = 0; nchanges > 0; src++, nchanges--) {
+        int32_t qos = 0;
+#ifdef DARLING
+        if (change_qos) {
+            const struct kevent_qos_s *change = change_qos++;
+            qos = change->qos;
+            /* The 64-bit conversion only carries the first two ext words. */
+            if (src->filter == EVFILT_PROC && (change->ext[2] || change->ext[3])) {
+                status = ENOTSUP;
+                goto err_path;
+            }
+        }
+#endif
 
-        if (kevent_copyin_one(kq, src) < 0) {
+        if (kevent_copyin_one_qos(kq, src, qos, -1) < 0) {
             dbg_printf("errno=%s",strerror(errno));
             status = errno;
             goto err_path;
@@ -287,9 +332,17 @@ kevent_copyin(struct kqueue *kq, const struct kevent64_s *src, int nchanges,
 
 err_path:
         if (nevents > 0) {
-            memcpy(eventlist, src, sizeof(*src));
+            /* A caller may pass one array as both changelist and eventlist;
+             * the copy would then be a self-memcpy. The kev is already in
+             * place in that case, so only copy when the pointers differ. */
+            if (eventlist != src)
+                memcpy(eventlist, src, sizeof(*src));
             eventlist->data = status;
             eventlist->flags = EV_ERROR;
+#ifdef DARLING
+            if (event_qos)
+                event_qos[nret].qos = qos;
+#endif
             nevents--;
             eventlist++;
             nret++;
@@ -393,10 +446,11 @@ kevent_impl(int kqfd, const struct kevent *changelist, int nchanges,
 extern pthread_mutex_t kq_mtx;
 
 int VISIBLE
-kevent64_impl(int kqfd, const struct kevent64_s *changelist, int nchanges,
+kevent64_qos_impl(int kqfd, const struct kevent64_s *changelist, int nchanges,
         struct kevent64_s *eventlist, int nevents,
         unsigned int flags,
-        const struct timespec *timeout)
+        const struct timespec *timeout,
+        const struct kevent_qos_s *change_qos, struct kevent_qos_s *event_qos)
 {
     struct kqueue *kq;
     struct timespec timeout_zero = { 0, 0 };
@@ -435,7 +489,7 @@ kevent64_impl(int kqfd, const struct kevent64_s *changelist, int nchanges,
      */
     if (nchanges > 0) {
         kqueue_lock(kq);
-        rv = kevent_copyin(kq, changelist, nchanges, eventlist, nevents);
+        rv = kevent_copyin(kq, changelist, nchanges, eventlist, nevents, change_qos, event_qos);
         kqueue_unlock(kq);
         dbg_printf("(%u) changelist: rv=%d", myid, rv);
         if (rv < 0)
@@ -460,23 +514,45 @@ kevent64_impl(int kqfd, const struct kevent64_s *changelist, int nchanges,
         nevents = MAX_KEVENT;
     if ((flags & KEVENT_FLAG_ERROR_EVENTS) == 0 && nevents > 0) {
         const struct timespec* ts = (flags & KEVENT_FLAG_IMMEDIATE) ? (&timeout_zero) : timeout;
+        const struct timespec *wait_ts;
+        struct timespec deadline, remaining;
+
+        /* a wakeup whose events are all dropped must not end a timed wait early */
+        if (ts != NULL && (ts->tv_sec != 0 || ts->tv_nsec != 0)) {
+            clock_gettime(CLOCK_MONOTONIC, &deadline);
+            deadline.tv_sec += ts->tv_sec;
+            deadline.tv_nsec += ts->tv_nsec;
+            if (deadline.tv_nsec >= 1000000000) {
+                deadline.tv_sec++;
+                deadline.tv_nsec -= 1000000000;
+            }
+        }
 again:
         /*
          * The events returned by kevent_wait() point at knotes. Another
          * thread may delete one of them before we copy it out, so knotes
          * queued for freeing are only reclaimed once no thread is waiting.
          */
+        wait_ts = ts;
+
         kqueue_lock(kq);
         kq->kq_waiters++;
+        if (kqops.kevent_wait_enter != NULL && kqops.kevent_wait_enter(kq))
+            wait_ts = &timeout_zero;
         kqueue_unlock(kq);
 
-        rv = kqops.kevent_wait(kq, nevents, ts);
+        rv = kqops.kevent_wait(kq, nevents, wait_ts);
         dbg_printf("kqops.kevent_wait returned %d", rv);
 
         kqueue_lock(kq);
         kq->kq_waiters--;
+        if (kqops.kevent_wait_exit != NULL)
+            rv = kqops.kevent_wait_exit(kq, rv, nevents);
         if (fastpath(rv > 0)) {
-            rv = kqops.kevent_copyout(kq, rv, eventlist, nevents);
+            if (event_qos && kqops.kevent_copyout_qos)
+                rv = kqops.kevent_copyout_qos(kq, rv, eventlist, nevents, event_qos);
+            else
+                rv = kqops.kevent_copyout(kq, rv, eventlist, nevents);
             ret += rv;
         }
 
@@ -488,6 +564,20 @@ again:
             /* Avoid returning 0 when waiting indefinitely in case of spurious wakeups */
             if (ts == NULL)
                 goto again;
+            if (ts->tv_sec != 0 || ts->tv_nsec != 0) {
+                struct timespec now;
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                remaining.tv_sec = deadline.tv_sec - now.tv_sec;
+                remaining.tv_nsec = deadline.tv_nsec - now.tv_nsec;
+                if (remaining.tv_nsec < 0) {
+                    remaining.tv_sec--;
+                    remaining.tv_nsec += 1000000000;
+                }
+                if (remaining.tv_sec > 0 || (remaining.tv_sec == 0 && remaining.tv_nsec > 0)) {
+                    ts = &remaining;
+                    goto again;
+                }
+            }
         } else {
             dbg_printf("(%u) kevent_wait failed", myid);
             goto out;
@@ -516,4 +606,13 @@ out:
     pthread_mutex_unlock(&kq_mtx);
 
     return (rv < 0) ? rv : ret;
+}
+
+int VISIBLE
+kevent64_impl(int kqfd, const struct kevent64_s *changelist, int nchanges,
+        struct kevent64_s *eventlist, int nevents,
+        unsigned int flags, const struct timespec *timeout)
+{
+    return kevent64_qos_impl(kqfd, changelist, nchanges, eventlist, nevents, flags,
+            timeout, NULL, NULL);
 }

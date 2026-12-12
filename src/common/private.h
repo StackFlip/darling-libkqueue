@@ -29,6 +29,7 @@
 
 struct kqueue;
 struct kevent64;
+struct kevent_qos_s;
 struct knote;
 struct map;
 struct eventfd;
@@ -57,6 +58,15 @@ int __close_for_kqueue(int fd);
 
 #include "debug.h"
 
+#ifdef DARLING
+# include <stdlib.h>
+# include "../darling/kq_alloc.h"
+# define malloc  __darling_kqueue_malloc
+# define calloc  __darling_kqueue_calloc
+# define realloc __darling_kqueue_realloc
+# define free    __darling_kqueue_free
+#endif
+
 /* Workaround for Android */
 #ifndef EPOLLONESHOT
 # define EPOLLONESHOT (1 << 30)
@@ -76,6 +86,8 @@ struct eventfd {
 #define KNFL_REGULAR_FILE    (0x02)  /* File descriptor is a regular file */
 #define KNFL_DEFER_DELETE    (0x04)  /* Defer deletion until re-enabled */
 #define KNFL_KNOTE_DELETED   (0x10)  /* The knote object is no longer valid */
+#define KNFL_LATE_EVENT      (0x20)  /* Deleted, but an event that took a message before is still to be delivered */
+#define KNFL_LATE_DELETE_ACK (0x40)  /* The deletion was reported as deferred (EINPROGRESS): the late event ends the knote */
 
 #define EVFILT_DROP 0
 #define EVFILT_DROP_POSTPROCESS (EVFILT_SYSCOUNT + 1)
@@ -194,6 +206,17 @@ struct kqueue_vtable {
     // Called in a fork child before the inherited kqueue is freed.
     // Optional (may be NULL).
     void (*kqueue_atfork)(struct kqueue *);
+    // Called with the kqueue locked after a thread has been counted in kq_waiters,
+    // before it waits. Returns nonzero if events are already pending (the wait must not block).
+    // Optional (may be NULL).
+    int  (*kevent_wait_enter)(struct kqueue *);
+    // Called with the kqueue locked after the thread has been removed from kq_waiters,
+    // with the result of kevent_wait and the number of events wanted. Returns the number of
+    // ready events to copy out (it may add events that are ready without a wait result).
+    // Optional (may be NULL).
+    int  (*kevent_wait_exit)(struct kqueue *, int, int);
+    int  (*kevent_copyout_qos)(struct kqueue *, int, struct kevent64_s *, int,
+            struct kevent_qos_s *);
 };
 extern const struct kqueue_vtable kqops;
 
@@ -228,6 +251,8 @@ struct knote * knote_new(void);
 void knote_release(struct knote *);
 void knote_insert(struct filter *, struct knote *);
 int  knote_delete(struct filter *, struct knote *);
+void knote_close_fd_atfork(struct knote *);
+void knote_free_all_atfork(struct filter *);
 void knote_delete_ident(struct filter *, uintptr_t);
 int  knote_init(void);
 int  knote_disable(struct filter *, struct knote *);

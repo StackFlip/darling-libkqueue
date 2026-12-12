@@ -67,7 +67,9 @@ get_fd_limit(void)
 #endif
 }
 
-static struct map *kqmap;
+/* pthread_once publishes the initial map outside kq_mtx. Close and spawn
+ * can check for it before any thread has called kqueue(). */
+static _Atomic(struct map *) kqmap;
 
 void
 libkqueue_init(void)
@@ -231,7 +233,6 @@ kqueue_closed_fd(int fd)
 	if (kqmap == NULL)
 		return;
 
-	struct filter* filt;
 	// we know it's not a kqueue FD (since kqueue_close() takes care of those),
 	// but it could be a fd inside a kqueue. Since we're creating duplicates of all fd's,
 	// we now have to walk through all known kqueues and remove the fd from them.
@@ -313,9 +314,22 @@ kqueue_dup(int oldfd, int newfd)
 #endif
 }
 
+static void kqueue_drop_alias_atfork(int fd, void *ptr, void *queue)
+{
+    struct kqueue *kq = queue;
+    if (ptr != kq)
+        return;
+    map_delete(kqmap, fd);
+    /* The platform hook closes the original epoll descriptor. */
+    if (fd != kq->kq_id)
+        (void) __close_for_kqueue(fd);
+}
+
 static void _kqueue_close_atfork_cb(int kqfd, void* kqptr, void* private)
 {
 	struct kqueue* kq = (struct kqueue*) kqptr;
+
+    int i;
 
     // Mutexes are not valid after a fork, reset it to unlocked state
     tracing_mutex_init(&kq->kq_mtx, NULL);
@@ -325,10 +339,23 @@ static void _kqueue_close_atfork_cb(int kqfd, void* kqptr, void* private)
     // The kernel objects backing the kqueue are shared with the parent,
     // which keeps using them. Detach from them before the teardown below,
     // so that it releases only the child's copies.
+    map_foreach(kqmap, kqueue_drop_alias_atfork, kq);
     if (kqops.kqueue_atfork != NULL)
         kqops.kqueue_atfork(kq);
 
-    kqueue_delref(kq);
+    for (i = 0; i < EVFILT_SYSCOUNT; i++) {
+        if (kq->kq_filt[i].kf_id == 0)
+            continue;
+        /* Free pending Mach messages and unlink late notes before the tree. */
+        if (kq->kq_filt[i].kf_id == EVFILT_MACHPORT)
+            kq->kq_filt[i].kf_destroy(&kq->kq_filt[i]);
+        knote_free_all_atfork(&kq->kq_filt[i]);
+    }
+    memset(&kq->kq_filt[0], 0, sizeof(kq->kq_filt));
+
+    kqueue_cleanup(kq);
+    kqops.kqueue_free(kq);
+    free(kq);
 }
 
 void VISIBLE kqueue_atfork(void)
@@ -336,6 +363,7 @@ void VISIBLE kqueue_atfork(void)
     // Mutexes are not valid after a fork, reset it to unlocked state
     pthread_mutex_init(&kq_mtx, NULL);
 #ifdef DARLING
+    __darling_kqueue_alloc_atfork();
     __darling_kqueue_listenregistry_atfork();
 #endif
     if (kqmap != NULL)
@@ -371,9 +399,13 @@ kqueue_impl(void)
         }
     }
 #else
-    (void) pthread_mutex_lock(&kq_mtx);
+    /* pthread_once already serialises libkqueue_init. The outer kq_mtx
+     * caused a lock-order inversion against libc's atfork-list lock:
+     * libkqueue_init calls pthread_atfork, while fork() takes the same
+     * libc lock before running our atfork handlers, which take kq_mtx. */
     (void) pthread_once(&kq_is_initialized, libkqueue_init);
-    /* Keep the fork barrier through publication of the new queue. */
+    /* Keep the fork barrier from descriptor creation through publication. */
+    pthread_mutex_lock(&kq_mtx);
 #endif
 
     kq = calloc(1, sizeof(*kq));
@@ -473,11 +505,13 @@ static void spawn_close_notes(struct knote *kn) {
     if (!kn) return;
     spawn_close_notes(RB_LEFT(kn, kn_entries));
     spawn_close_notes(RB_RIGHT(kn, kn_entries));
-    if (kn->kdata.kn_dupfd >= 0) __close_for_kqueue(kn->kdata.kn_dupfd);
+    knote_close_fd_atfork(kn);
 }
 void VISIBLE xsim_kqueue_spawn_child(void) {
     if (kqmap) map_foreach(kqmap, spawn_close_alias, NULL);
     for (struct kqueue *kq = spawn_queues; kq; kq = kq->kq_spawn_next) {
+        if (kq->kq_mp_wakefd >= 0)
+            __close_for_kqueue(kq->kq_mp_wakefd);
         for (int i = 0; i < EVFILT_SYSCOUNT; ++i) {
             spawn_close_notes(RB_ROOT(&kq->kq_filt[i].kf_knote));
         }
@@ -486,5 +520,8 @@ void VISIBLE xsim_kqueue_spawn_child(void) {
     kq_is_initialized = (pthread_once_t)PTHREAD_ONCE_INIT;
     spawn_queues = NULL;
     pthread_mutex_init(&kq_mtx, NULL);
+#ifdef DARLING
+    __darling_kqueue_alloc_atfork();
+#endif
     xsim_listen_spawn_child();
 }

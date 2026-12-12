@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <sys/queue.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -48,6 +49,8 @@
 #define XSIM_LINUX_SO_SNDBUF        7L
 #define XSIM_LINUX_IPPROTO_TCP      6L
 #define XSIM_LINUX_TCP_INFO         11L
+#define XSIM_LINUX_F_GETPIPE_SZ     1032L
+#define XSIM_LINUX_FIONREAD         0x541BL
 #define XSIM_LINUX_TIOCOUTQ         0x5411L
 #define XSIM_LINUX_EPOLLRDHUP       0x2000U
 
@@ -128,6 +131,11 @@ evfilt_socket_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 
     /* On return, data contains available write buffer space (sbspace), matching XNU filt_sowrite_common. */
     int fd = (src->kdata.kn_dupfd >= 0) ? src->kdata.kn_dupfd : (int)dst->ident;
+    if (src->kn_flags & KNFL_REGULAR_FILE) {
+        /* Darwin reports one byte of space for an always-writable file. */
+        dst->data = 1;
+        return (0);
+    }
     int sndbuf = 0;
     uint32_t slen = (uint32_t)sizeof(sndbuf);
     int outq = 0;
@@ -142,7 +150,16 @@ evfilt_socket_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
         long avail = (long)sndbuf - (long)outq;
         dst->data = (avail > 0) ? avail : ((ev->events & EPOLLOUT) ? 1 : 0);
     } else {
-        dst->data = (ev->events & EPOLLOUT) ? 4096 : 0;
+        /* Pipe capacities vary with the host and its per-user page limit. */
+        long capacity = __linux_syscall(__NR_fcntl, (long)fd, XSIM_LINUX_F_GETPIPE_SZ,
+                                        0L, 0L, 0L, 0L);
+        if (capacity >= 0) {
+            long rv = __linux_syscall(XSIM_LINUX_NR_IOCTL, (long)fd, XSIM_LINUX_FIONREAD,
+                                      (long)&outq, 0L, 0L, 0L);
+            dst->data = rv >= 0 && capacity > outq ? capacity - outq : 0;
+        } else {
+            dst->data = (ev->events & EPOLLOUT) ? 4096 : 0;
+        }
     }
 
     return (0);
@@ -156,9 +173,6 @@ evfilt_socket_knote_create(struct filter *filt, struct knote *kn)
     if (linux_get_descriptor_type(kn) < 0)
         return (-1);
 
-    if (kn->kn_flags & KNFL_REGULAR_FILE)
-        return (-1);
-
     kn->data.events = EPOLLOUT;
     if (kn->kev.flags & EV_ONESHOT || kn->kev.flags & EV_DISPATCH)
         kn->data.events |= EPOLLONESHOT;
@@ -170,7 +184,11 @@ evfilt_socket_knote_create(struct filter *filt, struct knote *kn)
     ev.events = kn->data.events;
     ev.data.ptr = kn;
 
-    kn->kdata.kn_dupfd = _dup_4libkqueue(kn->kev.ident);
+    /* epoll rejects regular files. A writable eventfd stands in for the file. */
+    if (kn->kn_flags & KNFL_REGULAR_FILE)
+        kn->kdata.kn_dupfd = eventfd(0, EFD_CLOEXEC);
+    else
+        kn->kdata.kn_dupfd = _dup_4libkqueue(kn->kev.ident);
     if (kn->kdata.kn_dupfd < 0)
         return (-1);
     fcntl(kn->kdata.kn_dupfd, F_SETFD, FD_CLOEXEC);

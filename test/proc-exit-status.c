@@ -173,9 +173,24 @@ static void expect_negative_space(void)
 	assert(kevent64(kq, &bad, 1, NULL, 0, 0, NULL) == -1);
 	assert(errno == ENOTSUP);
 
+	/* Process NOTE_SIGNAL is reserved for the separate EVFILT_SIGNAL channel. */
+	bad.fflags = NOTE_EXIT | NOTE_SIGNAL;
+	errno = 0;
+	assert(kevent64(kq, &bad, 1, NULL, 0, 0, NULL) == -1);
+	assert(errno == ENOTSUP);
+
+	/* Also reject the second extension word, including on the receipt path. */
+	bad.flags |= EV_RECEIPT;
+	bad.fflags = NOTE_EXIT;
+	bad.ext[1] = 1;
+	assert(kevent64(kq, &bad, 1, &bad, 1, 0, NULL) == 1);
+	assert((bad.flags & EV_ERROR) && bad.data == ENOTSUP);
+
 	/* 3. User passing NOTE_PASSINGFD with ext[0] == 0 strips NOTE_PASSINGFD and does not adopt fd 0. */
 	struct kevent64_s ev;
 	sync_parent_ready(p, pid, kq, NOTE_EXIT | NOTE_EXITSTATUS | XSIM_TEST_NOTE_PASSINGFD, &ev);
+	assert(!(ev.fflags & XSIM_TEST_NOTE_PASSINGFD));
+	assert(!ev.ext[0] && !ev.ext[1]);
 	int st = (int)ev.data;
 	assert(WIFEXITED(st) && WEXITSTATUS(st) == 19);
 	assert(close(kq) == 0);

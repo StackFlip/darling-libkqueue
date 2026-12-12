@@ -15,7 +15,9 @@
  */
 
 # define _GNU_SOURCE
+# include <fcntl.h>
 # include <poll.h>
+#include <stdbool.h>
 #include <pthread.h>
 #include "private.h"
 
@@ -45,7 +47,10 @@ const struct kqueue_vtable kqops = {
     linux_eventfd_raise,
     linux_eventfd_lower,
     linux_eventfd_descriptor,
-    linux_kqueue_atfork
+    linux_kqueue_atfork,
+    linux_machport_wait_enter,
+    linux_machport_wait_exit,
+    linux_kevent_copyout_qos,
 };
 
 static void tls_setup(void)
@@ -61,6 +66,12 @@ linux_kqueue_init(struct kqueue *kq)
         dbg_perror("epoll_create(2)");
         return (-1);
     }
+
+    LIST_INIT(&kq->kq_machports);
+    LIST_INIT(&kq->kq_mp_waiters);
+    kq->kq_mp_wakefd = -1;
+    kq->kq_mp_wake_raised = 0;
+    (void) fcntl(kq->kq_id, F_SETFD, FD_CLOEXEC);
 
     if (filter_register_all(kq) < 0) {
         __close_for_kqueue(kq->kq_id);
@@ -99,6 +110,8 @@ linux_kqueue_free(struct kqueue *kq UNUSED)
     /* -1 after linux_kqueue_atfork() */
     if (kq->kq_id >= 0)
         __close_for_kqueue(kq->kq_id);
+    if (kq->kq_mp_wakefd >= 0)
+        __close_for_kqueue(kq->kq_mp_wakefd);
     // abort();//FIXME
 }
 
@@ -115,6 +128,9 @@ linux_kqueue_atfork(struct kqueue *kq)
      */
     (void) __close_for_kqueue(kq->kq_id);
     kq->kq_id = -1;
+
+    /* the threads that waited in the parent do not exist in the child */
+    LIST_INIT(&kq->kq_mp_waiters);
 }
 
 static int
@@ -170,6 +186,12 @@ static struct epoll_event* epevt_get()
 	return epevt;
 }
 
+struct epoll_event *
+linux_kevent_epevt(void)
+{
+    return epevt_get();
+}
+
 int
 linux_kevent_wait(
         struct kqueue *kq, 
@@ -210,14 +232,17 @@ restart:
 }
 
 int
-linux_kevent_copyout(struct kqueue *kq, int nready,
-        struct kevent64_s *eventlist, int nevents UNUSED)
+linux_kevent_copyout_qos(struct kqueue *kq, int nready,
+        struct kevent64_s *eventlist, int nevents UNUSED, struct kevent_qos_s *event_qos)
 {
     struct epoll_event *ev;
     struct filter *filt;
     struct knote *kn;
     int i, nret, rv;
     struct kevent64_s* event;
+#ifdef DARLING
+    struct kevent64_s *first_event = eventlist;
+#endif
 
     nret = nready;
     for (i = 0; i < nready; i++) {
@@ -227,9 +252,12 @@ linux_kevent_copyout(struct kqueue *kq, int nready,
         /*
          * The knote may have been deleted or disabled by another thread
          * after epoll_wait() returned it. Such a knote must not be
-         * delivered (the caller may already have freed its udata).
+         * delivered (the caller may already have freed its udata),
+         * unless it has an event that was taken before (an EVFILT_MACHPORT
+         * knote whose message was received before it was deleted).
          */
-        if ((kn->kn_flags & KNFL_KNOTE_DELETED) || (kn->kev.flags & EV_DISABLE)) {
+        if (((kn->kn_flags & KNFL_KNOTE_DELETED) || (kn->kev.flags & EV_DISABLE))
+                && !linux_machport_deliverable(kn)) {
             nret--;
             continue;
         }
@@ -249,7 +277,23 @@ linux_kevent_copyout(struct kqueue *kq, int nready,
         /* If an empty kevent structure is returned, the event is discarded. */
         /* TODO: add these semantics to windows + solaris platform.c */
 
-        if (fastpath(event->filter != EVFILT_DROP && event->filter != EVFILT_DROP_POSTPROCESS)) {
+        bool delivered = event->filter != EVFILT_DROP && event->filter != EVFILT_DROP_POSTPROCESS;
+#ifdef DARLING
+        if (delivered && event_qos)
+            event_qos[event - first_event].qos = kn->kev.qos;
+#endif
+
+        if (kn->kn_flags & KNFL_KNOTE_DELETED) {
+            /* the last event of a deleted knote; there is nothing to disable or delete */
+            if (delivered)
+                eventlist++;
+            else
+                nret--;
+            linux_machport_delivered(kn);
+            continue;
+        }
+
+        if (fastpath(delivered)) {
             eventlist++;
         } else {
             dbg_puts("spurious wakeup, discarding event");
@@ -275,7 +319,16 @@ linux_kevent_copyout(struct kqueue *kq, int nready,
         }
     }
 
+    linux_machport_after_copyout(kq);
+
     return (nret);
+}
+
+int
+linux_kevent_copyout(struct kqueue *kq, int nready,
+        struct kevent64_s *eventlist, int nevents)
+{
+    return linux_kevent_copyout_qos(kq, nready, eventlist, nevents, NULL);
 }
 
 int

@@ -166,6 +166,10 @@ knote_free_all_atfork(struct filter *filt)
         knote_close_fd_atfork(kn);
         free(kn);
     }
+#if defined(__linux__)
+    if (filt->kf_id == EVFILT_VNODE)
+        linux_vnode_atfork(filt);
+#endif
     pthread_rwlock_init(&filt->kf_knote_mtx, NULL);
 }
 

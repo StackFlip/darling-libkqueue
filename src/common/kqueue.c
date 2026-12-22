@@ -514,6 +514,8 @@ void VISIBLE xsim_kqueue_spawn_child(void) {
             __close_for_kqueue(kq->kq_mp_wakefd);
         for (int i = 0; i < EVFILT_SYSCOUNT; ++i) {
             spawn_close_notes(RB_ROOT(&kq->kq_filt[i].kf_knote));
+            if (kq->kq_filt[i].kf_id == EVFILT_VNODE)
+                linux_vnode_atfork(&kq->kq_filt[i]);
         }
     }
     kqmap = NULL;

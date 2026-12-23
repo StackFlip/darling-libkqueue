@@ -36,10 +36,10 @@ knote_init(void)
 
 /*
  * EV_UDATA_SPECIFIC asks for a separate registration per udata value.
- * This is supported for EVFILT_READ, EVFILT_WRITE and EVFILT_SOCK, where
- * every knote already owns its own duplicate of the descriptor in epoll, for
- * EVFILT_VNODE, whose knotes share inotify watches but collect their events
- * separately, and for EVFILT_MEMORYSTATUS, whose knotes own nothing.
+ * Read, write and socket knotes have their own descriptor duplicates, Mach
+ * port and process knotes have their own channels to the server, vnode
+ * knotes share inotify watches but collect their events separately, and
+ * memorystatus knotes need no per-registration backend resource.
  */
 static int
 knote_udata_specific(const struct knote *kn)
@@ -51,6 +51,8 @@ knote_udata_specific(const struct knote *kn)
     case EVFILT_WRITE:
     case EVFILT_SOCK:
     case EVFILT_VNODE:
+    case EVFILT_MACHPORT:
+    case EVFILT_PROC:
     case EVFILT_MEMORYSTATUS:
         return (1);
     default:
@@ -81,11 +83,11 @@ knote_cmp(struct knote *a, struct knote *b)
 RB_GENERATE(knt, knote, kn_entries, knote_cmp)
 
 struct knote *
-knote_new(void)
+knote_new(const struct filter *filt)
 {
 	struct knote *res;
 
-    res = calloc(1, sizeof(struct knote));
+    res = calloc(1, sizeof(*res) + filt->kf_knote_buffer_size);
 	if (res == NULL)
         return (NULL);
 
@@ -209,11 +211,12 @@ knote_lookup(struct filter *filt, const struct kevent64_s *kev)
 }
 
 /* Delete every registration of ident in this filter, whatever its udata */
-void
+bool
 knote_delete_ident(struct filter *filt, uintptr_t ident)
 {
     struct knote query;
     struct knote *kn;
+    bool removed = false;
 
     memset(&query, 0, sizeof(query));
     query.kev.ident = ident;
@@ -230,7 +233,9 @@ knote_delete_ident(struct filter *filt, uintptr_t ident)
             break;
         if (knote_delete(filt, kn) < 0)
             break;
+        removed = true;
     }
+    return removed;
 }
     
 #if DEADWOOD

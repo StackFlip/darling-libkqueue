@@ -18,6 +18,8 @@
 #define  _KQUEUE_PRIVATE_H
 
 #include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 // #include "config.h"
@@ -30,6 +32,11 @@
 struct kqueue;
 struct kevent64;
 struct kevent_qos_s;
+struct kevent_data_area {
+    uintptr_t base;
+    size_t remaining;
+    bool stack;
+};
 struct knote;
 struct map;
 struct eventfd;
@@ -85,6 +92,7 @@ struct eventfd {
 #define KNFL_PASSIVE_SOCKET  (0x01)  /* Socket is in listen(2) mode */
 #define KNFL_REGULAR_FILE    (0x02)  /* File descriptor is a regular file */
 #define KNFL_DEFER_DELETE    (0x04)  /* Defer deletion until re-enabled */
+#define KNFL_SOCKET          (0x08)  /* File descriptor is a socket */
 #define KNFL_KNOTE_DELETED   (0x10)  /* The knote object is no longer valid */
 #define KNFL_LATE_EVENT      (0x20)  /* Deleted, but an event that took a message before is still to be delivered */
 #define KNFL_LATE_DELETE_ACK (0x40)  /* The deletion was reported as deferred (EINPROGRESS): the late event ends the knote */
@@ -158,6 +166,7 @@ struct filter {
     RB_HEAD(knt, knote) kf_knote;
     pthread_rwlock_t    kf_knote_mtx;
     struct kqueue      *kf_kqueue;
+    size_t             kf_knote_buffer_size; /* storage immediately after each knote */
 #if defined(FILTER_PLATFORM_SPECIFIC)
     FILTER_PLATFORM_SPECIFIC;
 #endif
@@ -168,6 +177,9 @@ struct filter {
 
 struct kqueue {
     int             kq_id;
+#ifdef DARLING
+    int             kq_internal; /* created by __darling_kqueue_internal */
+#endif
     struct filter   kq_filt[EVFILT_SYSCOUNT];
     fd_set          kq_fds, kq_rfds; 
     int             kq_nfds;
@@ -179,8 +191,10 @@ struct kqueue {
     RB_ENTRY(kqueue) entries;
     LIST_HEAD(knt2free, knote) kq_tofree;
     unsigned int    kq_waiters; /* threads in kevent_wait(); protected by kq_mtx */
-    struct kqueue *kq_spawn_next;
-    int kq_spawn_locked;
+    LIST_ENTRY(kqueue) kq_live; /* in the list of kqueues not yet freed */
+#ifdef DARLING
+    int             kq_close_notify; /* nonblocking eventfd for implicit note deletions */
+#endif
 };
 
 struct kqueue_vtable {
@@ -216,7 +230,7 @@ struct kqueue_vtable {
     // Optional (may be NULL).
     int  (*kevent_wait_exit)(struct kqueue *, int, int);
     int  (*kevent_copyout_qos)(struct kqueue *, int, struct kevent64_s *, int,
-            struct kevent_qos_s *);
+            struct kevent_qos_s *, struct kevent_data_area *);
 };
 extern const struct kqueue_vtable kqops;
 
@@ -246,14 +260,14 @@ int kevent_copyin_one_internal(struct kqueue *kq, const struct kevent64_s *src, 
  */
 struct knote * knote_lookup(struct filter *, const struct kevent64_s *);
 //DEADWOOD: struct knote * knote_get_by_data(struct filter *filt, intptr_t);
-struct knote * knote_new(void);
+struct knote * knote_new(const struct filter *);
 #define knote_retain(kn) atomic_inc(&kn->kn_ref)
 void knote_release(struct knote *);
 void knote_insert(struct filter *, struct knote *);
 int  knote_delete(struct filter *, struct knote *);
 void knote_close_fd_atfork(struct knote *);
 void knote_free_all_atfork(struct filter *);
-void knote_delete_ident(struct filter *, uintptr_t);
+bool knote_delete_ident(struct filter *, uintptr_t);
 int  knote_init(void);
 int  knote_disable(struct filter *, struct knote *);
 void knote_delete_all(struct filter *);
@@ -299,5 +313,9 @@ int  posix_evfilt_user_knote_enable(struct filter *, struct knote *);
 int  posix_evfilt_user_knote_disable(struct filter *, struct knote *);
 
 */
+
+#ifdef DARLING
+# include "../darling/kq_fd.h"
+#endif
 
 #endif  /* ! _KQUEUE_PRIVATE_H */

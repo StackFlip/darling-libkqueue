@@ -133,7 +133,7 @@ linux_evfilt_user_knote_create(struct filter *filt, struct knote *kn)
     int evfd;
 
     /* Create an eventfd; copyout must never block on it */
-    evfd = eventfd(0, EFD_NONBLOCK);
+    evfd = kq_internal_fd(eventfd(0, EFD_NONBLOCK));
     if (evfd < 0) {
         dbg_perror("eventfd");
         goto errout;
@@ -208,10 +208,8 @@ int
 linux_evfilt_user_knote_delete(struct filter *filt, struct knote *kn)
 {
     if (epoll_ctl(filter_epfd(filt), EPOLL_CTL_DEL, 
-                kn->kdata.kn_eventfd, NULL) < 0) {
+                kn->kdata.kn_eventfd, NULL) < 0)
         dbg_perror("epoll_ctl(2)");
-        return (-1);
-    }
     if (__close_for_kqueue(kn->kdata.kn_eventfd) < 0) {
         dbg_perror("close(2)");
         return (-1);

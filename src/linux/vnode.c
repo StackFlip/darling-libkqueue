@@ -150,12 +150,12 @@ open_instance(struct filter *filt)
     if (filt->kf_inotifyfd >= 0)
         return (0);
 
-    filt->kf_inotifyfd = inotify_init1(IN_NONBLOCK);
+    filt->kf_inotifyfd = kq_internal_fd(inotify_init1(IN_NONBLOCK));
     if (filt->kf_inotifyfd < 0) {
         dbg_perror("inotify_init1(2)");
         return (-1);
     }
-    filt->kf_vnode_wakefd = eventfd(0, 0);
+    filt->kf_vnode_wakefd = kq_internal_fd(eventfd(0, 0));
     if (filt->kf_vnode_wakefd < 0
             || fcntl(filt->kf_vnode_wakefd, F_SETFL, O_NONBLOCK) < 0) {
         dbg_perror("eventfd(2)");

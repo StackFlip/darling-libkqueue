@@ -186,9 +186,9 @@ evfilt_socket_knote_create(struct filter *filt, struct knote *kn)
 
     /* epoll rejects regular files. A writable eventfd stands in for the file. */
     if (kn->kn_flags & KNFL_REGULAR_FILE)
-        kn->kdata.kn_dupfd = eventfd(0, EFD_CLOEXEC);
+        kn->kdata.kn_dupfd = kq_internal_fd(eventfd(0, EFD_CLOEXEC));
     else
-        kn->kdata.kn_dupfd = _dup_4libkqueue(kn->kev.ident);
+        kn->kdata.kn_dupfd = kq_internal_fd(_dup_4libkqueue(kn->kev.ident));
     if (kn->kdata.kn_dupfd < 0)
         return (-1);
     fcntl(kn->kdata.kn_dupfd, F_SETFD, FD_CLOEXEC);
@@ -241,12 +241,10 @@ evfilt_socket_knote_delete(struct filter *filt, struct knote *kn)
     if (kn->kdata.kn_dupfd < 0)
         return (0);
 
-    if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_DEL, kn->kdata.kn_dupfd, NULL) < 0) {
-        if (errno != ENOENT && errno != EBADF) {
-            dbg_perror("epoll_ctl(2)");
-            return (-1);
-        }
-    }
+    /* close the duplicate even so: it keeps the watched file open */
+    if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_DEL, kn->kdata.kn_dupfd, NULL) < 0
+            && errno != ENOENT && errno != EBADF)
+        dbg_perror("epoll_ctl(2)");
     (void) __close_for_kqueue(kn->kdata.kn_dupfd);
     kn->kdata.kn_dupfd = -1;
     return 0;
@@ -419,7 +417,7 @@ evfilt_sock_knote_create(struct filter *filt, struct knote *kn)
     kn->data.vnode.size = 0;
     kn->kn_epollfd = filter_epfd(filt);
 
-    kn->kdata.kn_dupfd = _dup_4libkqueue((int)kn->kev.ident);
+    kn->kdata.kn_dupfd = kq_internal_fd(_dup_4libkqueue((int)kn->kev.ident));
     if (kn->kdata.kn_dupfd < 0)
         return (-1);
     fcntl(kn->kdata.kn_dupfd, F_SETFD, FD_CLOEXEC);
@@ -479,12 +477,10 @@ evfilt_sock_knote_delete(struct filter *filt, struct knote *kn)
     if (kn->kdata.kn_dupfd < 0)
         return (0);
 
-    if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_DEL, kn->kdata.kn_dupfd, NULL) < 0) {
-        if (errno != ENOENT && errno != EBADF) {
-            dbg_perror("epoll_ctl(2)");
-            return (-1);
-        }
-    }
+    /* close the duplicate even so: it keeps the watched file open */
+    if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_DEL, kn->kdata.kn_dupfd, NULL) < 0
+            && errno != ENOENT && errno != EBADF)
+        dbg_perror("epoll_ctl(2)");
     (void) __close_for_kqueue(kn->kdata.kn_dupfd);
     kn->kdata.kn_dupfd = -1;
     return (0);

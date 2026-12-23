@@ -23,6 +23,7 @@
 
 #ifdef DARLING
 #include "../darling/listenregistry.h"
+#include <darling/emulation/linux_premigration/ext/for-libkqueue.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <sys/param.h>
 #endif
@@ -61,11 +62,32 @@ static void tls_setup(void)
 int
 linux_kqueue_init(struct kqueue *kq)
 {
+#ifdef DARLING
+    int number;
+#endif
+
     kq->kq_id = epoll_create(1);
     if (kq->kq_id < 0) {
         dbg_perror("epoll_create(2)");
         return (-1);
     }
+#ifdef DARLING
+    /*
+     * That is the number kqueue() hands out. The kqueue waits on a descriptor of its own, which stays until
+     * the kqueue is freed: a kevent() may read kq_id without a lock while the program closes its numbers.
+     */
+    number = kq->kq_id;
+    kq->kq_id = kq_internal_fd(_dup_4libkqueue(number));
+    if (kq->kq_id < 0) {
+        __close_for_kqueue(number);
+        errno = EMFILE;
+        return (-1);
+    }
+    (void) fcntl(number, F_SETFD, FD_CLOEXEC);
+    /* a kqueue of the system's own (libdispatch's): the descriptor is not one a program has on macOS */
+    if (kq->kq_internal)
+        number = kq_internal_fd(number);
+#endif
 
     LIST_INIT(&kq->kq_machports);
     LIST_INIT(&kq->kq_mp_waiters);
@@ -74,6 +96,9 @@ linux_kqueue_init(struct kqueue *kq)
     (void) fcntl(kq->kq_id, F_SETFD, FD_CLOEXEC);
 
     if (filter_register_all(kq) < 0) {
+#ifdef DARLING
+        __close_for_kqueue(number);
+#endif
         __close_for_kqueue(kq->kq_id);
         return (-1);
     }
@@ -101,7 +126,11 @@ linux_kqueue_init(struct kqueue *kq)
     }
 #endif
 
+#ifdef DARLING
+    return (number);
+#else
     return (0);
+#endif
 }
 
 void
@@ -237,13 +266,23 @@ restart:
  */
 static int
 deliver_knote(struct kqueue *kq, struct knote *kn, struct epoll_event *ev,
-        struct kevent64_s *event, struct kevent_qos_s *qos)
+        struct kevent64_s *event, struct kevent_qos_s *qos,
+        struct kevent_data_area *data)
 {
     struct filter *filt;
     int rv;
 
     filt = &kq->kq_filt[~(kn->kev.filter)];
-    rv = filt->kf_copyout(event, kn, ev);
+#ifdef DARLING
+    if (qos)
+        qos->ext[2] = qos->ext[3] = 0;
+    if (qos && kn->kev.filter == EVFILT_MACHPORT)
+        rv = linux_machport_copyout_qos(event, kn, ev, qos, data);
+    else
+#else
+    (void) data;
+#endif
+        rv = filt->kf_copyout(event, kn, ev);
     if (slowpath(rv < 0)) {
         dbg_puts("knote_copyout failed");
         /* XXX-FIXME: hard to handle this without losing events */
@@ -292,7 +331,8 @@ deliver_knote(struct kqueue *kq, struct knote *kn, struct epoll_event *ev,
 
 int
 linux_kevent_copyout_qos(struct kqueue *kq, int nready,
-        struct kevent64_s *eventlist, int nevents, struct kevent_qos_s *event_qos)
+        struct kevent64_s *eventlist, int nevents, struct kevent_qos_s *event_qos,
+        struct kevent_data_area *data)
 {
     struct epoll_event *ev;
     struct filter *filt;
@@ -315,7 +355,7 @@ linux_kevent_copyout_qos(struct kqueue *kq, int nready,
             linux_vnode_collect(filt);
             room = nevents - nret - (nready - i - 1);
             while (room > 0 && (kn = linux_vnode_next_pending(filt)) != NULL) {
-                if (deliver_knote(kq, kn, ev, &eventlist[nret], QOS_SLOT(nret))) {
+                if (deliver_knote(kq, kn, ev, &eventlist[nret], QOS_SLOT(nret), data)) {
                     nret++;
                     room--;
                 }
@@ -339,7 +379,7 @@ linux_kevent_copyout_qos(struct kqueue *kq, int nready,
             dbg_puts("kevent copyout for zero filter, discarding!");
             continue;
         }
-        if (deliver_knote(kq, kn, ev, &eventlist[nret], QOS_SLOT(nret)))
+        if (deliver_knote(kq, kn, ev, &eventlist[nret], QOS_SLOT(nret), data))
             nret++;
     }
 
@@ -354,7 +394,7 @@ int
 linux_kevent_copyout(struct kqueue *kq, int nready,
         struct kevent64_s *eventlist, int nevents)
 {
-    return linux_kevent_copyout_qos(kq, nready, eventlist, nevents, NULL);
+    return linux_kevent_copyout_qos(kq, nready, eventlist, nevents, NULL, NULL);
 }
 
 int
@@ -362,7 +402,7 @@ linux_eventfd_init(struct eventfd *e)
 {
     int evfd;
 
-    evfd = eventfd(0, 0);
+    evfd = kq_internal_fd(eventfd(0, 0));
     if (evfd < 0) {
         dbg_perror("eventfd");
         return (-1);
@@ -473,6 +513,7 @@ linux_get_descriptor_type(struct knote *kn)
      */
     if (! S_ISSOCK(sb.st_mode))
         return (0);
+    kn->kn_flags |= KNFL_SOCKET;
 
     slen = sizeof(lsock);
     lsock = 0;

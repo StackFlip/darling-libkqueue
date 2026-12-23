@@ -104,7 +104,6 @@ struct linux_machport_event;
 struct linux_machport_waiter {
     LIST_ENTRY(linux_machport_waiter) entries;
     int tid;
-    int workloop_buffer; /* the caller supplies a per-wait receive arena */
 };
 
 struct linux_machport_state {
@@ -126,9 +125,6 @@ struct linux_machport_state {
  */
 #define KNOTE_PLATFORM_SPECIFIC \
     int kn_epollfd; /* A copy of filter->epfd */      \
-    union { \
-        char kn_extra_buffer[64]; /* Extra data buffer used by some filters (EVFILT_MACHPORT) */ \
-    }; \
     union { \
         int kn_timerfd; \
         int kn_signalfd; \
@@ -157,7 +153,7 @@ void    linux_kqueue_atfork(struct kqueue *);
 int     linux_kevent_wait(struct kqueue *, int, const struct timespec *);
 int     linux_kevent_copyout(struct kqueue *, int, struct kevent64_s *, int);
 int     linux_kevent_copyout_qos(struct kqueue *, int, struct kevent64_s *, int,
-                                struct kevent_qos_s *);
+                                struct kevent_qos_s *, struct kevent_data_area *);
 struct epoll_event *linux_kevent_epevt(void);
 
 int     linux_knote_copyout(struct kevent64_s *, struct knote *);
@@ -165,6 +161,8 @@ int     linux_knote_copyout(struct kevent64_s *, struct knote *);
 /* EVFILT_MACHPORT hooks (machport.c) */
 int     linux_machport_wait_enter(struct kqueue *);
 int     linux_machport_wait_exit(struct kqueue *, int, int);
+int     linux_machport_copyout_qos(struct kevent64_s *, struct knote *, void *,
+                                  struct kevent_qos_s *, struct kevent_data_area *);
 int     linux_machport_deliverable(struct knote *);
 void    linux_machport_delivered(struct knote *);
 void    linux_machport_after_copyout(struct kqueue *);

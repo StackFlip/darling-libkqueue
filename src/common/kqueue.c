@@ -29,6 +29,7 @@
 #endif
 
 #ifdef DARLING
+#include <darling/emulation/linux_premigration/ext/for-libkqueue.h>
 #include "../darling/listenregistry.h"
 #endif
 
@@ -118,6 +119,9 @@ kqueue_cmp(struct kqueue *a, struct kqueue *b)
 }
 #endif
 
+/* Every kqueue not yet freed, whether a number still names it or not; protected by kq_mtx */
+static LIST_HEAD(, kqueue) kq_live_list;
+
 void kqueue_cleanup(struct kqueue* kq)
 {
     struct knote *next, *tmp;
@@ -144,6 +148,7 @@ static void kqueue_free_cb(int kqfd, void* kqptr, void* private) {
 void
 kqueue_free(struct kqueue *kq)
 {
+	LIST_REMOVE(kq, kq_live);
 	kqueue_cleanup(kq);
 	// XXX: we should be doing this more efficiently (i.e. without walking through all open kqueues)
 	map_foreach(kqmap, kqueue_free_cb, kq);
@@ -181,12 +186,58 @@ kqueue_close(int kqfd)
     struct kqueue* kq = kqueue_lookup(kqfd);
 	if (kq != NULL) {
 		result = 1;
+#ifdef DARLING
+		/* only this number: duplicates keep the kqueue */
+		map_delete(kqmap, kqfd);
+		__close_for_kqueue(kqfd);
+#endif
 		kqueue_delref(kq);
 	}
     pthread_mutex_unlock(&kq_mtx);
 
 	return result;
 }
+
+#ifdef DARLING
+bool VISIBLE
+kqueue_has_notes(int kqfd)
+{
+    bool has_notes = false;
+
+    pthread_mutex_lock(&kq_mtx);
+    struct kqueue *kq = kqmap != NULL ? kqueue_lookup(kqfd) : NULL;
+    if (kq != NULL)
+        kqueue_addref(kq);
+    pthread_mutex_unlock(&kq_mtx);
+    if (kq == NULL)
+        return false;
+
+    kqueue_lock(kq);
+    for (int i = 0; i < EVFILT_SYSCOUNT; ++i) {
+        if (!RB_EMPTY(&kq->kq_filt[i].kf_knote)) {
+            has_notes = true;
+            break;
+        }
+    }
+    kqueue_unlock(kq);
+
+    pthread_mutex_lock(&kq_mtx);
+    kqueue_delref(kq);
+    pthread_mutex_unlock(&kq_mtx);
+    return has_notes;
+}
+
+bool VISIBLE
+kqueue_set_close_notify(int kqfd, int eventfd)
+{
+    pthread_mutex_lock(&kq_mtx);
+    struct kqueue *kq = kqmap != NULL ? kqueue_lookup(kqfd) : NULL;
+    if (kq != NULL)
+        __atomic_store_n(&kq->kq_close_notify, eventfd, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&kq_mtx);
+    return kq != NULL;
+}
+#endif
 
 struct kqueue_close_context {
 	// optimization to avoid allocations in most cases
@@ -197,10 +248,7 @@ struct kqueue_close_context {
 	bool dynamic_buffer;
 };
 
-static void kqueue_close_ref_cb(int kqfd, void* kqptr, void* private) {
-	struct kqueue* kq = kqptr;
-	struct kqueue_close_context* context = private;
-
+static void kqueue_close_ref(struct kqueue* kq, struct kqueue_close_context* context) {
 	if (context->kq_count >= context->buffer_size) {
 		void* new_buffer = realloc(context->dynamic_buffer ? context->kqs_to_check : NULL, sizeof(*context->kqs_to_check) * (context->buffer_size * 2));
 
@@ -233,8 +281,8 @@ kqueue_closed_fd(int fd)
 	if (kqmap == NULL)
 		return;
 
-	// we know it's not a kqueue FD (since kqueue_close() takes care of those),
-	// but it could be a fd inside a kqueue. Since we're creating duplicates of all fd's,
+	// it could be a fd inside a kqueue (a kqueue's own number too: kqueues can watch each
+	// other; kqueue_close() handles the kqueue it names). Since we're creating duplicates of all fd's,
 	// we now have to walk through all known kqueues and remove the fd from them.
 
 	struct kqueue_close_context context;
@@ -252,25 +300,37 @@ kqueue_closed_fd(int fd)
 	//        just access those kqueues without additional locks (only the individual kqueue lock).
 
 	pthread_mutex_lock(&kq_mtx);
-	map_foreach(kqmap, kqueue_close_ref_cb, &context);
+	struct kqueue* live;
+	/* a kqueue whose numbers are all closed still watches while a kevent() is in it */
+	LIST_FOREACH(live, &kq_live_list, kq_live)
+		kqueue_close_ref(live, &context);
 	pthread_mutex_unlock(&kq_mtx);
 
 	for (size_t i = 0; i < context.kq_count; ++i) {
 		struct kqueue* kq = context.kqs_to_check[i];
 
 		struct filter* filt;
+		bool removed = false;
 
 		kqueue_lock(kq);
 		// drop every registration of the fd, including udata-specific ones
 		if (filter_lookup(&filt, kq, EVFILT_READ) == 0)
-			knote_delete_ident(filt, fd);
+			removed |= knote_delete_ident(filt, fd);
 		if (filter_lookup(&filt, kq, EVFILT_WRITE) == 0)
-			knote_delete_ident(filt, fd);
+			removed |= knote_delete_ident(filt, fd);
 		if (filter_lookup(&filt, kq, EVFILT_SOCK) == 0)
-			knote_delete_ident(filt, fd);
+			removed |= knote_delete_ident(filt, fd);
 		if (filter_lookup(&filt, kq, EVFILT_VNODE) == 0)
-			knote_delete_ident(filt, fd);
+			removed |= knote_delete_ident(filt, fd);
 		kqueue_unlock(kq);
+
+#ifdef DARLING
+		int notify = __atomic_load_n(&kq->kq_close_notify, __ATOMIC_RELAXED);
+		if (removed && notify >= 0)
+			eventfd_write(notify, 1);
+#else
+		(void)removed;
+#endif
 	}
 
 	// now release the references we added
@@ -302,7 +362,13 @@ kqueue_dup(int oldfd, int newfd)
     pthread_mutex_lock(&kq_mtx);
 
     struct kqueue* kq = kqueue_lookup(oldfd);
-    if (kq != NULL)
+    struct kqueue* replaced = kqueue_lookup(newfd);
+    /* dup2() put another file on a number of a kqueue: that number is gone */
+    if (replaced != NULL && replaced != kq) {
+        map_delete(kqmap, newfd);
+        kqueue_delref(replaced);
+    }
+    if (kq != NULL && kq != replaced)
     {
         kqueue_addref(kq);
         map_insert(kqmap, newfd, kq);
@@ -316,21 +382,60 @@ kqueue_dup(int oldfd, int newfd)
 #endif
 }
 
-static void kqueue_drop_alias_atfork(int fd, void *ptr, void *queue)
+/* Holds every kqueue still across a fork, so that the child does not inherit
+ * a list or tree that another thread was changing. */
+void VISIBLE kqueue_prefork(void)
 {
-    struct kqueue *kq = queue;
-    if (ptr != kq)
-        return;
-    map_delete(kqmap, fd);
-    /* The platform hook closes the original epoll descriptor. */
-    if (fd != kq->kq_id)
-        (void) __close_for_kqueue(fd);
+    struct kqueue *kq;
+
+    pthread_mutex_lock(&kq_mtx);
+    LIST_FOREACH(kq, &kq_live_list, kq_live)
+        kqueue_lock(kq);
+#ifdef DARLING
+    __darling_kqueue_listenregistry_prefork();
+#endif
 }
 
-static void _kqueue_close_atfork_cb(int kqfd, void* kqptr, void* private)
+/* Must run in the child before it closes any descriptor: closing one takes
+ * these locks. */
+void VISIBLE kqueue_postfork(bool child)
 {
-	struct kqueue* kq = (struct kqueue*) kqptr;
+    struct kqueue *kq;
 
+#ifdef DARLING
+    if (!child)
+        __darling_kqueue_listenregistry_postfork_parent();
+#endif
+    LIST_FOREACH(kq, &kq_live_list, kq_live) {
+        if (child)
+            tracing_mutex_init(&kq->kq_mtx, NULL);
+        else
+            kqueue_unlock(kq);
+    }
+    if (!child) {
+        pthread_mutex_unlock(&kq_mtx);
+        return;
+    }
+    pthread_mutex_init(&kq_mtx, NULL);
+#ifdef DARLING
+    __darling_kqueue_alloc_atfork();
+    __darling_kqueue_listenregistry_atfork();
+#endif
+}
+
+#ifdef DARLING
+/* A kqueue is not inherited: besides kq_id, the child has the program's numbers. */
+static void kqueue_atfork_number_cb(int fd, void *kqptr, void *private)
+{
+    if (kqptr != private)
+        return;
+    map_delete(kqmap, fd);
+    (void) __close_for_kqueue(fd);
+}
+#endif
+
+static void kqueue_close_atfork(struct kqueue* kq)
+{
     int i;
 
     // Mutexes are not valid after a fork, reset it to unlocked state
@@ -338,10 +443,13 @@ static void _kqueue_close_atfork_cb(int kqfd, void* kqptr, void* private)
     // The threads that were waiting on it do not exist in the child
     kq->kq_waiters = 0;
 
+#ifdef DARLING
+    map_foreach(kqmap, kqueue_atfork_number_cb, kq);
+#endif
+
     // The kernel objects backing the kqueue are shared with the parent,
     // which keeps using them. Detach from them before the teardown below,
     // so that it releases only the child's copies.
-    map_foreach(kqmap, kqueue_drop_alias_atfork, kq);
     if (kqops.kqueue_atfork != NULL)
         kqops.kqueue_atfork(kq);
 
@@ -368,10 +476,14 @@ void VISIBLE kqueue_atfork(void)
     __darling_kqueue_alloc_atfork();
     __darling_kqueue_listenregistry_atfork();
 #endif
-    if (kqmap != NULL)
-    {
-        map_foreach(kqmap, _kqueue_close_atfork_cb, NULL);
+    struct kqueue *kq, *next;
+
+    /* no unlinking: without kqueue_prefork() the fork may have caught an insert or a removal half done */
+    for (kq = LIST_FIRST(&kq_live_list); kq != NULL; kq = next) {
+        next = LIST_NEXT(kq, kq_live);
+        kqueue_close_atfork(kq);
     }
+    LIST_INIT(&kq_live_list);
 }
 
 void kqueue_addref(struct kqueue *kq)
@@ -386,11 +498,12 @@ void kqueue_delref(struct kqueue *kq)
 	}
 }
 
-int VISIBLE
-kqueue_impl(void)
+static int
+kqueue_create(int internal)
 {
 	struct kqueue *kq;
     struct kqueue *tmp;
+    int number;
 
 #ifdef _WIN32
     if (InterlockedCompareExchange(&kq_init_begin, 0, 1) == 0) {
@@ -417,33 +530,71 @@ kqueue_impl(void)
     }
 
     kq->kq_ref = 1;
+#ifdef DARLING
+    kq->kq_close_notify = -1;
+    kq->kq_internal = internal;
+#else
+    (void) internal;
+#endif
 	tracing_mutex_init(&kq->kq_mtx, NULL);
     LIST_INIT(&kq->kq_tofree);
 
-    if (kqops.kqueue_init(kq) < 0) {
+    number = kqops.kqueue_init(kq);
+    if (number < 0) {
         free(kq);
         pthread_mutex_unlock(&kq_mtx);
         return (-1);
     }
+#ifndef DARLING
+    number = kq->kq_id;
+#endif
 
-    dbg_printf("created kqueue, fd=%d", kq->kq_id);
+    dbg_printf("created kqueue, fd=%d", number);
 
-    tmp = map_delete(kqmap, kq->kq_id);
+    tmp = map_delete(kqmap, number);
+#ifdef DARLING
+    /* left by a close that went past kqueue_close(): its reference goes with it */
+    if (tmp != NULL && tmp != (void *) -1)
+        kqueue_delref(tmp);
+#else
     if (tmp != NULL) {
         dbg_puts("FIXME -- memory leak here");
         // TODO: kqops.kqueue_free(tmp), or (better yet) decrease it's refcount
     }
-    if (map_insert(kqmap, kq->kq_id, kq) < 0) {
+#endif
+    if (map_insert(kqmap, number, kq) < 0) {
         dbg_puts("map insertion failed");
+#ifdef DARLING
+        __close_for_kqueue(number);
+#endif
         kqops.kqueue_free(kq);
         free(kq);
         pthread_mutex_unlock(&kq_mtx);
         return (-1);
     }
+    LIST_INSERT_HEAD(&kq_live_list, kq, kq_live);
     pthread_mutex_unlock(&kq_mtx);
 
-    return (kq->kq_id);
+    return (number);
 }
+
+int VISIBLE
+kqueue_impl(void)
+{
+    return (kqueue_create(0));
+}
+
+#ifdef DARLING
+/*
+ * A kqueue for the system's own use (libdispatch's manager): on macOS that one is not a file descriptor, so its
+ * descriptor lives in the internal range and leaves the numbers a program counts on free.
+ */
+int VISIBLE
+__darling_kqueue_internal(void)
+{
+    return (kqueue_create(1));
+}
+#endif
 
 static FILE* debug_file_actual_file = NULL;
 static pthread_once_t debug_file_once_token = PTHREAD_ONCE_INIT;
@@ -462,43 +613,13 @@ FILE* debug_file()
 	return debug_file_actual_file;
 }
 
-/* posix_spawn children proceed directly to fd-actions and exec/_exit; no
- * client atfork callback runs. Quiesce map and note mutation before the real
- * fork. Child cleanup closes only its descriptor copies, never modifies the
- * shared epoll registrations or sends requests on a parent's Mach channel.
- * The child-only metadata pages are reclaimed by that exec/_exit. */
-extern void xsim_listen_spawn_prepare(void);
-extern void xsim_listen_spawn_parent(void);
-extern void xsim_listen_spawn_child(void);
-static struct kqueue *spawn_queues;
-static void spawn_lock_queue(int fd, void *pointer, void *unused) {
-    (void)fd;
-    (void)unused;
-    struct kqueue *kq = pointer;
-    if (kq->kq_spawn_locked) return;
-    kqueue_lock(kq);
-    kq->kq_spawn_locked = 1;
-    kq->kq_spawn_next = spawn_queues;
-    spawn_queues = kq;
-}
-void VISIBLE xsim_kqueue_spawn_prepare(void) {
-    pthread_mutex_lock(&kq_mtx);
-    spawn_queues = NULL;
-    if (kqmap) map_foreach(kqmap, spawn_lock_queue, NULL);
-    xsim_listen_spawn_prepare();
-}
-void VISIBLE xsim_kqueue_spawn_parent(void) {
-    xsim_listen_spawn_parent();
-    while (spawn_queues) {
-        struct kqueue *kq = spawn_queues;
-        spawn_queues = kq->kq_spawn_next;
-        kq->kq_spawn_locked = 0;
-        kq->kq_spawn_next = NULL;
-        kqueue_unlock(kq);
-    }
-    pthread_mutex_unlock(&kq_mtx);
-}
-static void spawn_close_alias(int fd, void *pointer, void *unused) {
+/* A posix_spawn child goes straight on to its file actions and exec/_exit; no
+ * client atfork callback runs. kqueue_prefork()/kqueue_postfork() around the
+ * fork keep every queue still, so the lists can be walked here. This closes
+ * only the child's descriptor copies: it never changes the shared epoll
+ * registrations and sends nothing on a parent's channel. The child-only
+ * metadata pages are reclaimed by that exec/_exit. */
+static void spawn_close_number(int fd, void *pointer, void *unused) {
     (void)pointer;
     (void)unused;
     __close_for_kqueue(fd);
@@ -510,8 +631,10 @@ static void spawn_close_notes(struct knote *kn) {
     knote_close_fd_atfork(kn);
 }
 void VISIBLE xsim_kqueue_spawn_child(void) {
-    if (kqmap) map_foreach(kqmap, spawn_close_alias, NULL);
-    for (struct kqueue *kq = spawn_queues; kq; kq = kq->kq_spawn_next) {
+    struct kqueue *kq;
+    if (kqmap) map_foreach(kqmap, spawn_close_number, NULL);
+    LIST_FOREACH(kq, &kq_live_list, kq_live) {
+        __close_for_kqueue(kq->kq_id);
         if (kq->kq_mp_wakefd >= 0)
             __close_for_kqueue(kq->kq_mp_wakefd);
         for (int i = 0; i < EVFILT_SYSCOUNT; ++i) {
@@ -520,12 +643,11 @@ void VISIBLE xsim_kqueue_spawn_child(void) {
                 linux_vnode_atfork(&kq->kq_filt[i]);
         }
     }
+    /* A later kqueue_atfork() must not close these numbers again. */
+    LIST_INIT(&kq_live_list);
     kqmap = NULL;
     kq_is_initialized = (pthread_once_t)PTHREAD_ONCE_INIT;
-    spawn_queues = NULL;
-    pthread_mutex_init(&kq_mtx, NULL);
 #ifdef DARLING
-    __darling_kqueue_alloc_atfork();
+    __darling_kqueue_listenregistry_clear();
 #endif
-    xsim_listen_spawn_child();
 }

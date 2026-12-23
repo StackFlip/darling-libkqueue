@@ -65,7 +65,7 @@ evfilt_fs_knote_create(struct filter *filt, struct knote *kn)
         dbg_printf("openat /proc/mounts: %s", strerror(errno));
         return (-1);
     }
-    kn->kdata.kn_dupfd = fd;
+    kn->kdata.kn_dupfd = kq_internal_fd(fd);
 #else
     kn->kdata.kn_dupfd = open("/proc/mounts", O_RDONLY | O_CLOEXEC);
     if (kn->kdata.kn_dupfd == -1) {

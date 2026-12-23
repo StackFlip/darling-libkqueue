@@ -70,6 +70,7 @@ int evfilt_signal_knote_create(struct filter *filt, struct knote *kn)
     int result = _dserver_rpc_kqchan_proc_open_4libkqueue(getpid(),
             XSIM_SIGNAL_CHANNEL | (unsigned)kn->kev.ident, &fd);
     if (result < 0) { errno = result == -12 ? ENOMEM : result == -22 ? EINVAL : EIO; return -1; }
+    fd = kq_internal_fd(fd);
     kn->kdata.kn_signalfd = fd;
     kn->kev.flags |= EV_CLEAR;
     if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || signal_enable(filt, kn) < 0) {

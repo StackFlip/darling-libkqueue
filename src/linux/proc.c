@@ -127,58 +127,55 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 	dst->fflags = reply.fflags;
 	dst->data = (reply.fflags & (KQ_PROC_NOTE_EXITSTATUS | KQ_PROC_NOTE_FORK)) ? reply.data : 0;
 
+	// a fork of a tracked process comes with the kqchan of the child,
+	// which is ours to close unless a knote takes it
+	fd = -1;
+	reply_cmsg = CMSG_FIRSTHDR(&reply_msg);
+	if (reply_cmsg && reply_cmsg->cmsg_level == SOL_SOCKET && reply_cmsg->cmsg_type == SCM_RIGHTS && reply_cmsg->cmsg_len == CMSG_LEN(sizeof(int)))
+		memcpy(&fd, CMSG_DATA(reply_cmsg), sizeof(int));
+
 	if (dst->fflags & NOTE_FORK)
 	{
-		if ((dst->fflags & NOTE_TRACKERR) == 0 && src->kev.fflags & NOTE_TRACK)
+		if (src->kev.fflags & NOTE_TRACK)
 		{
 			// The server automatically creates
 			// a new fd for the subprocess if NOTE_TRACK is used.
 			// This is because otherwise we would miss NOTE_EXEC
 			// most of the time.
 
-			reply_cmsg = CMSG_FIRSTHDR(&reply_msg);
-			if (!reply_cmsg || reply_cmsg->cmsg_level != SOL_SOCKET || reply_cmsg->cmsg_type != SCM_RIGHTS || reply_cmsg->cmsg_len != CMSG_LEN(sizeof(int))) {
-				dbg_puts("evfilt_proc_copyout() no new kqchan passed with reply");
-				return -1;
-			}
-
-			memcpy(&fd, CMSG_DATA(reply_cmsg), sizeof(int));
-
-			if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
-				dbg_puts("evfilt_proc_copyout() failed to make new kqchan close-on-exec");
-				(void) __close_for_kqueue(fd);
-				return -1;
-			}
-
-			unsigned int new_pid = reply.data & NOTE_PDATAMASK;
-
-			dbg_printf("Received new fd %d for pid %d\n", fd, new_pid);
-
-			// Start following the child process
-			struct kqueue* kq = src->kn_kq;
-			struct kevent64_s change;
-
-			change.ident = new_pid;
-			change.filter = EVFILT_PROC;
-			change.flags = EV_ADD | EV_ENABLE;
-			change.fflags = src->kev.fflags & ~KQ_PROC_NOTE_PASSINGFD;
-			change.data = 0;
-			change.udata = src->kev.udata;
-			change.ext[0] = 0;
-			change.ext[1] = 0;
-
-			if (kevent_copyin_one_internal(kq, &change, fd) == -1) {
-				(void) __close_for_kqueue(fd);
+			// NOTE_TRACKERR from the server comes without a descriptor
+			if (fd < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+				dbg_puts("evfilt_proc_copyout() no usable kqchan passed with reply");
 				dst->fflags |= NOTE_TRACKERR;
+			} else {
+				unsigned int new_pid = reply.data & NOTE_PDATAMASK;
+
+				dbg_printf("Received new fd %d for pid %d\n", fd, new_pid);
+
+				// Start following the child process
+				struct kqueue* kq = src->kn_kq;
+				struct kevent64_s change = { 0 };
+
+				change.ident = new_pid;
+				change.filter = EVFILT_PROC;
+				change.flags = EV_ADD | EV_ENABLE;
+				change.fflags = src->kev.fflags & ~KQ_PROC_NOTE_PASSINGFD;
+				change.udata = src->kev.udata;
+
+				// a child which the program watches already keeps its registration (EEXIST)
+				if (kevent_copyin_one_internal(kq, &change, fd) == 0)
+					fd = -1; // the new knote's
+				else if (errno != EEXIST)
+					dst->fflags |= NOTE_TRACKERR;
 			}
 		}
 
 		// This happens when we were added with NOTE_TRACK,
 		// but not with NOTE_FORK. The kernel notifies us
 		// about the fork anyway so that we can act, but we
-		// don't deliver it to the program.
+		// don't deliver it to the program, unless tracking failed.
 
-		if (!(src->kev.fflags & NOTE_FORK))
+		if (!(src->kev.fflags & NOTE_FORK) && !(dst->fflags & NOTE_TRACKERR))
 			dst->filter = EVFILT_DROP; // drop event
 	}
 	else if (dst->fflags & NOTE_EXIT)
@@ -194,6 +191,9 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 		if (!(src->kev.fflags & NOTE_EXIT))
 			dst->filter = EVFILT_DROP_POSTPROCESS; // drop event
 	}
+
+	if (fd >= 0)
+		(void) __close_for_kqueue(fd);
 
     return (0);
 }

@@ -268,6 +268,8 @@ kqueue_closed_fd(int fd)
 			knote_delete_ident(filt, fd);
 		if (filter_lookup(&filt, kq, EVFILT_SOCK) == 0)
 			knote_delete_ident(filt, fd);
+		if (filter_lookup(&filt, kq, EVFILT_VNODE) == 0)
+			knote_delete_ident(filt, fd);
 		kqueue_unlock(kq);
 	}
 

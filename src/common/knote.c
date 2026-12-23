@@ -23,6 +23,10 @@
 
 #include "alloc.h"
 
+#ifndef EVFILT_SOCK
+#define EVFILT_SOCK (-13)
+#endif
+
 int
 knote_init(void)
 {
@@ -32,16 +36,26 @@ knote_init(void)
 
 /*
  * EV_UDATA_SPECIFIC asks for a separate registration per udata value.
- * This is supported for EVFILT_READ and EVFILT_WRITE, where every knote
- * already owns its own duplicate of the descriptor in epoll, and for
- * EVFILT_MEMORYSTATUS, whose knotes own nothing.
+ * This is supported for EVFILT_READ, EVFILT_WRITE and EVFILT_SOCK, where
+ * every knote already owns its own duplicate of the descriptor in epoll, for
+ * EVFILT_VNODE, whose knotes share inotify watches but collect their events
+ * separately, and for EVFILT_MEMORYSTATUS, whose knotes own nothing.
  */
 static int
 knote_udata_specific(const struct knote *kn)
 {
-    return ((kn->kev.filter == EVFILT_READ || kn->kev.filter == EVFILT_WRITE
-            || kn->kev.filter == EVFILT_MEMORYSTATUS)
-            && (kn->kev.flags & EV_UDATA_SPECIFIC));
+    if (!(kn->kev.flags & EV_UDATA_SPECIFIC))
+        return (0);
+    switch (kn->kev.filter) {
+    case EVFILT_READ:
+    case EVFILT_WRITE:
+    case EVFILT_SOCK:
+    case EVFILT_VNODE:
+    case EVFILT_MEMORYSTATUS:
+        return (1);
+    default:
+        return (0);
+    }
 }
 
 static int

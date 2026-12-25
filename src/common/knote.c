@@ -35,29 +35,15 @@ knote_init(void)
 }
 
 /*
- * EV_UDATA_SPECIFIC asks for a separate registration per udata value.
- * Read, write and socket knotes have their own descriptor duplicates, Mach
- * port and process knotes have their own channels to the server, vnode
- * knotes share inotify watches but collect their events separately, and
- * memorystatus knotes need no per-registration backend resource.
+ * EV_UDATA_SPECIFIC asks for a separate registration per udata value. That
+ * works for every filter: no knote shares a descriptor, a timer or a channel
+ * to the server with another one, and vnode knotes, which share inotify
+ * watches, collect their events separately.
  */
 static int
 knote_udata_specific(const struct knote *kn)
 {
-    if (!(kn->kev.flags & EV_UDATA_SPECIFIC))
-        return (0);
-    switch (kn->kev.filter) {
-    case EVFILT_READ:
-    case EVFILT_WRITE:
-    case EVFILT_SOCK:
-    case EVFILT_VNODE:
-    case EVFILT_MACHPORT:
-    case EVFILT_PROC:
-    case EVFILT_MEMORYSTATUS:
-        return (1);
-    default:
-        return (0);
-    }
+    return ((kn->kev.flags & EV_UDATA_SPECIFIC) != 0);
 }
 
 static int

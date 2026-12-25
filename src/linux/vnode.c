@@ -19,6 +19,8 @@
 #include "private.h"
 #ifdef DARLING
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darling/emulation/linux_premigration/ext/for-libkqueue.h>
+#include <poll.h>
 #endif
 
 #ifndef NDEBUG
@@ -380,6 +382,91 @@ watch_path(int inofd, const char *path, int fd, uint32_t mask)
 #endif
 }
 
+#ifdef DARLING
+/*
+ * A watch for only the attributes of a regular file needs no inotify instance:
+ * darlingserver watches the file for all the programs that ask, and gives them
+ * an eventfd to share. Nearly every simulator program watches the file for
+ * simulated memory warnings this way, and a user has few inotify instances.
+ * Nobody reads the eventfd, so it stays readable, and epoll reports each new
+ * change as an edge. The event passes through the server, so it can arrive a
+ * moment after the change. That is only for the system's own kqueues, which
+ * serve dispatch sources: a program can poll its own kqueue right after a
+ * change. Returns -1 if the caller has to watch the file itself.
+ */
+static int
+watch_attributes(struct filter *filt, struct knote *kn)
+{
+    struct epoll_event ev;
+    struct pollfd raised;
+    struct stat sb;
+    int event = -1;
+
+    if (!filt->kf_kqueue->kq_internal || kn->kev.fflags != NOTE_ATTRIB
+            || fstat(kn->kev.ident, &sb) < 0 || !S_ISREG(sb.st_mode))
+        return (-1);
+    if (_dserver_rpc_attribute_watch_4libkqueue(kn->kev.ident, &event) != 0 || event < 0)
+        return (-1);
+    event = kq_internal_fd(event);
+    if (event < 0)
+        return (-1);
+    (void) fcntl(event, F_SETFD, FD_CLOEXEC);
+
+    /* epoll reports an eventfd that was raised for an earlier change at once */
+    raised.fd = event;
+    raised.events = POLLIN;
+    raised.revents = 0;
+    kn->kn_vn.stale = poll(&raised, 1, 0) != 0;
+    if (fstat(kn->kev.ident, &sb) == 0)
+        vnode_snapshot(kn, &sb);
+
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.ptr = kn;
+    if (epoll_ctl(filter_epfd(filt), EPOLL_CTL_ADD, event, &ev) < 0) {
+        dbg_perror("epoll_ctl(2)");
+        (void) __close_for_kqueue(event);
+        return (-1);
+    }
+    clear_events(kn);
+    kn->kdata.kn_dupfd = event;
+
+    return (0);
+}
+
+static void
+unwatch_attributes(struct filter *filt, struct knote *kn)
+{
+    if (kn->kdata.kn_dupfd < 0)
+        return;
+    /* closing is not enough: the other watchers keep the eventfd open */
+    (void) epoll_ctl(filter_epfd(filt), EPOLL_CTL_DEL, kn->kdata.kn_dupfd, NULL);
+    (void) __close_for_kqueue(kn->kdata.kn_dupfd);
+    kn->kdata.kn_dupfd = -1;
+}
+
+/* The event of darlingserver was raised */
+static void
+attributes_changed(struct knote *kn)
+{
+    struct stat sb;
+
+    if (kn->kdata.kn_dupfd < 0)
+        return;
+    if (kn->kn_vn.stale) {
+        kn->kn_vn.stale = 0;
+        if (fstat(kn->kev.ident, &sb) == 0 && sb.st_nlink == kn->data.vnode.nlink
+                && !vnode_attrs_changed(kn, &sb))
+            return;
+    }
+    kn->kn_vn.mask |= IN_ATTRIB;
+}
+#else
+# define watch_attributes(filt, kn) (-1)
+# define unwatch_attributes(filt, kn) do { } while (0)
+# define attributes_changed(kn) do { } while (0)
+#endif
+
 static int
 add_watch(struct filter *filt, struct knote *kn)
 {
@@ -387,7 +474,9 @@ add_watch(struct filter *filt, struct knote *kn)
     uint32_t mask;
     int wd;
 
-    if (kn->kn_vn.wd >= 0)
+    if (kn->kn_vn.wd >= 0 || kn->kdata.kn_dupfd >= 0)
+        return (0);
+    if (watch_attributes(filt, kn) == 0)
         return (0);
 
     /* Convert the fd to a pathname */
@@ -445,6 +534,7 @@ delete_watch(struct filter *filt, struct knote *kn)
     struct knote *other;
     int wd = kn->kn_vn.wd;
 
+    unwatch_attributes(filt, kn);
     if (kn->kn_vn.queued) {
         TAILQ_REMOVE(&filt->kf_vnode_pending, kn, kn_vn.pending);
         kn->kn_vn.queued = 0;
@@ -469,13 +559,15 @@ int
 evfilt_vnode_copyout(struct kevent64_s *dst, struct knote *src, void *ptr UNUSED)
 {
     struct stat sb;
-    uint32_t mask = src->kn_vn.mask;    /* events of the vnode itself */
+    uint32_t mask;              /* events of the vnode itself */
     uint32_t fflags = 0;
     int entries = src->kn_vn.entries;
     int subdirs = src->kn_vn.subdirs || src->kn_vn.moved_dir;
     int attrib;
     int truncated = 0;
 
+    attributes_changed(src);
+    mask = src->kn_vn.mask;
     clear_events(src);
 
     kevent_int_to_64(&src->kev, dst);
@@ -561,6 +653,7 @@ evfilt_vnode_knote_create(struct filter *filt, struct knote *kn)
     vnode_snapshot(kn, &sb);
     kn->kev.data = -1;
     kn->kn_vn.wd = -1;
+    kn->kdata.kn_dupfd = -1;
 
     return (add_watch(filt, kn));
 }

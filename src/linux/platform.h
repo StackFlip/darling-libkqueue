@@ -88,6 +88,7 @@ struct linux_vnode_state {
     unsigned char subdirs;      /* a subdirectory was added or removed */
     unsigned char moved_dir;    /* a subdirectory was renamed from this directory */
     unsigned char queued;       /* in kf_vnode_pending */
+    unsigned char stale;        /* the shared event was raised before this registration */
     TAILQ_ENTRY(knote) watching;
     TAILQ_ENTRY(knote) pending;
 };

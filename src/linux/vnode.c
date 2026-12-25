@@ -20,7 +20,6 @@
 #ifdef DARLING
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/linux_premigration/ext/for-libkqueue.h>
-#include <poll.h>
 #endif
 
 #ifndef NDEBUG
@@ -182,10 +181,11 @@ errout:
     return (-1);
 }
 
+/* A disabled knote keeps its events until it is enabled */
 static void
 queue_knote(struct filter *filt, struct knote *kn)
 {
-    if (!kn->kn_vn.queued) {
+    if (!kn->kn_vn.queued && !(kn->kev.flags & EV_DISABLE)) {
         kn->kn_vn.queued = 1;
         TAILQ_INSERT_TAIL(&filt->kf_vnode_pending, kn, kn_vn.pending);
     }
@@ -260,6 +260,15 @@ recover_from_overflow(struct filter *filt)
     }
 }
 
+static void
+raise_wake(struct filter *filt)
+{
+    uint64_t one = 1;
+
+    if (!TAILQ_EMPTY(&filt->kf_vnode_pending))
+        (void) write(filt->kf_vnode_wakefd, &one, sizeof(one));
+}
+
 /* Hand every event queued on the inotify instance to the knotes watching it */
 void
 linux_vnode_collect(struct filter *filt)
@@ -292,11 +301,7 @@ linux_vnode_collect(struct filter *filt)
             }
         }
     }
-    if (!TAILQ_EMPTY(&filt->kf_vnode_pending)) {
-        uint64_t one = 1;
-
-        (void) write(filt->kf_vnode_wakefd, &one, sizeof(one));
-    }
+    raise_wake(filt);
 }
 
 struct knote *
@@ -392,13 +397,52 @@ watch_path(int inofd, const char *path, int fd, uint32_t mask)
  * change as an edge. The event passes through the server, so it can arrive a
  * moment after the change. That is only for the system's own kqueues, which
  * serve dispatch sources: a program can poll its own kqueue right after a
- * change. Returns -1 if the caller has to watch the file itself.
+ * change.
  */
+
+/*
+ * The count of an eventfd is how often it was raised, as nobody reads it.
+ * Linux tells it without a read only here.
+ */
+static uint64_t
+times_raised(int event)
+{
+    static const char name[] = "eventfd-count:";
+    char buf[256], *count;
+    int fd;
+    long n;
+
+    snprintf(buf, sizeof(buf), "/proc/self/fdinfo/%d", event);
+    fd = __linux_syscall(__NR_openat, -100L /* AT_FDCWD */, (long)buf, 02000000L /* O_CLOEXEC */, 0L, 0L, 0L);
+    if (fd < 0)
+        return (0);
+    n = __linux_syscall(__NR_read, (long)fd, (long)buf, (long)(sizeof(buf) - 1), 0L, 0L, 0L);
+    (void) __close_for_kqueue(fd);
+    buf[n < 0 ? 0 : n] = '\0';
+    count = strstr(buf, name);
+    return (count == NULL ? 0 : strtoull(count + sizeof(name) - 1, NULL, 16));
+}
+
+/* epoll reports at once if the event was ever raised; attributes_changed() knows whether that is news */
+static int
+poll_attributes(struct filter *filt, struct knote *kn)
+{
+    struct epoll_event ev;
+
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.ptr = kn;
+    if (epoll_ctl(filter_epfd(filt), EPOLL_CTL_ADD, kn->kdata.kn_dupfd, &ev) < 0 && errno != EEXIST) {
+        dbg_perror("epoll_ctl(2)");
+        return (-1);
+    }
+    return (0);
+}
+
+/* Returns -1 if the caller has to watch the file itself */
 static int
 watch_attributes(struct filter *filt, struct knote *kn)
 {
-    struct epoll_event ev;
-    struct pollfd raised;
     struct stat sb;
     int event = -1;
 
@@ -411,27 +455,23 @@ watch_attributes(struct filter *filt, struct knote *kn)
     if (event < 0)
         return (-1);
     (void) fcntl(event, F_SETFD, FD_CLOEXEC);
-
-    /* epoll reports an eventfd that was raised for an earlier change at once */
-    raised.fd = event;
-    raised.events = POLLIN;
-    raised.revents = 0;
-    kn->kn_vn.stale = poll(&raised, 1, 0) != 0;
-    if (fstat(kn->kev.ident, &sb) == 0)
-        vnode_snapshot(kn, &sb);
-
-    memset(&ev, 0, sizeof(ev));
-    ev.events = EPOLLIN | EPOLLET;
-    ev.data.ptr = kn;
-    if (epoll_ctl(filter_epfd(filt), EPOLL_CTL_ADD, event, &ev) < 0) {
-        dbg_perror("epoll_ctl(2)");
+    kn->kdata.kn_dupfd = event;
+    kn->kn_vn.raised = times_raised(event);
+    if (poll_attributes(filt, kn) < 0) {
         (void) __close_for_kqueue(event);
+        kn->kdata.kn_dupfd = -1;
         return (-1);
     }
-    clear_events(kn);
-    kn->kdata.kn_dupfd = event;
 
     return (0);
+}
+
+/* The other watchers keep the eventfd open, so closing it would not be enough for epoll */
+static void
+unpoll_attributes(struct filter *filt, struct knote *kn)
+{
+    if (kn->kdata.kn_dupfd >= 0)
+        (void) epoll_ctl(filter_epfd(filt), EPOLL_CTL_DEL, kn->kdata.kn_dupfd, NULL);
 }
 
 static void
@@ -439,30 +479,29 @@ unwatch_attributes(struct filter *filt, struct knote *kn)
 {
     if (kn->kdata.kn_dupfd < 0)
         return;
-    /* closing is not enough: the other watchers keep the eventfd open */
-    (void) epoll_ctl(filter_epfd(filt), EPOLL_CTL_DEL, kn->kdata.kn_dupfd, NULL);
+    unpoll_attributes(filt, kn);
     (void) __close_for_kqueue(kn->kdata.kn_dupfd);
     kn->kdata.kn_dupfd = -1;
 }
 
-/* The event of darlingserver was raised */
+/* Whether epoll reported a change that this knote did not report yet */
 static void
 attributes_changed(struct knote *kn)
 {
-    struct stat sb;
+    uint64_t raised;
 
     if (kn->kdata.kn_dupfd < 0)
         return;
-    if (kn->kn_vn.stale) {
-        kn->kn_vn.stale = 0;
-        if (fstat(kn->kev.ident, &sb) == 0 && sb.st_nlink == kn->data.vnode.nlink
-                && !vnode_attrs_changed(kn, &sb))
-            return;
-    }
+    raised = times_raised(kn->kdata.kn_dupfd);
+    if (raised != 0 && raised == kn->kn_vn.raised)
+        return;
+    kn->kn_vn.raised = raised;
     kn->kn_vn.mask |= IN_ATTRIB;
 }
 #else
 # define watch_attributes(filt, kn) (-1)
+# define poll_attributes(filt, kn) (0)
+# define unpoll_attributes(filt, kn) do { } while (0)
 # define unwatch_attributes(filt, kn) do { } while (0)
 # define attributes_changed(kn) do { } while (0)
 #endif
@@ -522,10 +561,29 @@ add_watch(struct filter *filt, struct knote *kn)
     }
 
     kn->kn_vn.wd = wd;
-    clear_events(kn);
     TAILQ_INSERT_TAIL(&filt->kf_vnode_watching, kn, kn_vn.watching);
 
     return (0);
+}
+
+static void
+unqueue_knote(struct filter *filt, struct knote *kn)
+{
+    if (kn->kn_vn.queued) {
+        TAILQ_REMOVE(&filt->kf_vnode_pending, kn, kn_vn.pending);
+        kn->kn_vn.queued = 0;
+        linux_vnode_update_wake(filt);
+    }
+}
+
+/* Queue the events that arrived while the knote was disabled */
+static void
+requeue_knote(struct filter *filt, struct knote *kn)
+{
+    if (kn->kn_vn.mask != 0 || kn->kn_vn.entries) {
+        queue_knote(filt, kn);
+        raise_wake(filt);
+    }
 }
 
 static int
@@ -535,11 +593,7 @@ delete_watch(struct filter *filt, struct knote *kn)
     int wd = kn->kn_vn.wd;
 
     unwatch_attributes(filt, kn);
-    if (kn->kn_vn.queued) {
-        TAILQ_REMOVE(&filt->kf_vnode_pending, kn, kn_vn.pending);
-        kn->kn_vn.queued = 0;
-        linux_vnode_update_wake(filt);
-    }
+    unqueue_knote(filt, kn);
     if (wd < 0)
         return (0);
     TAILQ_REMOVE(&filt->kf_vnode_watching, kn, kn_vn.watching);
@@ -654,6 +708,7 @@ evfilt_vnode_knote_create(struct filter *filt, struct knote *kn)
     kn->kev.data = -1;
     kn->kn_vn.wd = -1;
     kn->kdata.kn_dupfd = -1;
+    clear_events(kn);
 
     return (add_watch(filt, kn));
 }
@@ -662,15 +717,23 @@ int
 evfilt_vnode_knote_modify(struct filter *filt, struct knote *kn, 
         const struct kevent64_s *kev)
 {
-    /* Re-adding the registration replaces the events it watches for. An
-       enabled knote gets a new watch with the new mask; a disabled one
-       has no watch, and enabling it creates one from the new flags. */
+    /* Re-adding the registration replaces the events it watches for. Events
+       that already arrived stay. libdispatch also enables a source this way,
+       with the same events. */
+    int same = kn->kev.fflags == kev->fflags;
+
     kn->kev.fflags = kev->fflags;
-    if (kn->kev.flags & EV_DISABLE)
+    if (same && (kn->kn_vn.wd >= 0 || kn->kdata.kn_dupfd >= 0))
         return (0);
+    /* A disabled knote gets the new watch when it is enabled */
     if (delete_watch(filt, kn) < 0)
         return (-1);
-    return (add_watch(filt, kn));
+    if (kn->kev.flags & EV_DISABLE)
+        return (0);
+    if (add_watch(filt, kn) < 0)
+        return (-1);
+    requeue_knote(filt, kn);
+    return (0);
 }
 
 int
@@ -682,13 +745,23 @@ evfilt_vnode_knote_delete(struct filter *filt, struct knote *kn)
 int
 evfilt_vnode_knote_enable(struct filter *filt, struct knote *kn)
 {
-    return add_watch(filt, kn);
+    if (kn->kdata.kn_dupfd >= 0)
+        return (poll_attributes(filt, kn));
+    /* The watch may have ended with the file, which is one of the events */
+    if (kn->kn_vn.mask == 0 && !kn->kn_vn.entries)
+        return (add_watch(filt, kn));
+    requeue_knote(filt, kn);
+    return (0);
 }
 
+/* A disabled registration still collects events (kqueue(2): "The filter itself
+   is not disabled"). libdispatch disables a source while its handler runs. */
 int
 evfilt_vnode_knote_disable(struct filter *filt, struct knote *kn)
 {
-    return delete_watch(filt, kn);
+    unpoll_attributes(filt, kn);
+    unqueue_knote(filt, kn);
+    return (0);
 }
 
 const struct filter evfilt_vnode = {

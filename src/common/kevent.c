@@ -271,7 +271,8 @@ kevent_copyin_one_qos(struct kqueue *kq, const struct kevent64_s *src,
         if (was_disabled)
             rv = filt->kn_enable(filt, kn);
         dbg_printf("kn_enable returned %d", rv);
-    } else if (!(src->flags & EV_ADD) && (src->flags == 0 || src->flags & EV_RECEIPT)) {
+    } else {
+        /* As in XNU, whatever other flags a change has, the filter gets it. */
         kn->kev.udata = src->udata;
         rv = filt->kn_modify(filt, kn, src);
         dbg_printf("kn_modify returned %d", rv);

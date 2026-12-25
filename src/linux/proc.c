@@ -238,6 +238,7 @@ evfilt_proc_knote_create(struct filter *filt, struct knote *kn)
 			return -1;
 		}
 
+		kn->kdata.kn_dupfd = kq_internal_fd(kn->kdata.kn_dupfd);
 		fcntl(kn->kdata.kn_dupfd, F_SETFD, FD_CLOEXEC);
 	}
 

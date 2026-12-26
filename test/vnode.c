@@ -383,13 +383,36 @@ test_kevent_vnode_truncate_is_attrib(struct test_context *ctx)
     kevent_add(ctx->kqfd, &kev, ctx->vnode_fd, EVFILT_VNODE, EV_ADD | EV_CLEAR,
             NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB, 0, NULL);
 
-    if (ftruncate(ctx->vnode_fd, 1) < 0)
+    if (ftruncate(ctx->vnode_fd, 0) < 0)
         die("ftruncate");
-    vnode_expect(ctx->kqfd, ctx->vnode_fd, NOTE_ATTRIB, "ftruncate to a smaller size");
+    vnode_expect(ctx->kqfd, ctx->vnode_fd, NOTE_ATTRIB, "ftruncate to nothing");
 
-    if (write(ctx->vnode_fd, "more", 4) != 4)
+    if (pwrite(ctx->vnode_fd, "more", 4, 0) != 4)
         die("write");
     vnode_expect(ctx->kqfd, ctx->vnode_fd, NOTE_WRITE | NOTE_EXTEND, "write");
+
+    kevent_add(ctx->kqfd, &kev, ctx->vnode_fd, EVFILT_VNODE, EV_DELETE, 0, 0, NULL);
+}
+
+/* A file that is emptied and written again was written, also when the new
+   content is shorter and nobody asked for events in between. */
+void
+test_kevent_vnode_write_again(struct test_context *ctx)
+{
+    struct kevent kev;
+    int fd;
+
+    if (pwrite(ctx->vnode_fd, "before", 6, 0) != 6)
+        die("pwrite");
+    kevent_add(ctx->kqfd, &kev, ctx->vnode_fd, EVFILT_VNODE, EV_ADD | EV_CLEAR,
+            NOTE_WRITE | NOTE_EXTEND | NOTE_DELETE | NOTE_RENAME, 0, NULL);
+
+    if ((fd = open(ctx->testfile, O_WRONLY | O_TRUNC)) < 0)
+        die("open");
+    if (write(fd, "after", 5) != 5)
+        die("write");
+    close(fd);
+    vnode_expect(ctx->kqfd, ctx->vnode_fd, NOTE_WRITE | NOTE_EXTEND, "shorter content");
 
     kevent_add(ctx->kqfd, &kev, ctx->vnode_fd, EVFILT_VNODE, EV_DELETE, 0, 0, NULL);
 }
@@ -556,6 +579,7 @@ test_evfilt_vnode(struct test_context *ctx)
     test(kevent_vnode_dir_entries, ctx);
     test(kevent_vnode_note_link, ctx);
     test(kevent_vnode_truncate_is_attrib, ctx);
+    test(kevent_vnode_write_again, ctx);
     test(kevent_vnode_note_delete, ctx);
     /* TODO: test r590 corner case where a descriptor is closed and
              the associated knote is automatically freed. */

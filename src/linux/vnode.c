@@ -659,13 +659,21 @@ evfilt_vnode_copyout(struct kevent64_s *dst, struct knote *src, void *ptr UNUSED
            write; a write never makes a file smaller, so a smaller file
            after IN_MODIFY was truncated. Truncations that keep or grow
            the size cannot be told apart from writes and stay NOTE_WRITE.
+           A smaller file that is not empty was most likely emptied and
+           written again: inotify merges the two into one IN_MODIFY. It
+           gets both notes, so that no write is missed; ftruncate() to a
+           smaller size other than 0 gets a NOTE_WRITE too many.
            Evidence: black-box observation on macOS 27.0.1 arm64 (tier 2):
            ftruncate() to a smaller size and open(O_TRUNC) give only
            NOTE_ATTRIB with every vnode note requested.
-           Test: test_kevent_vnode_truncate_is_attrib (test/vnode.c) */
+           Tests: test_kevent_vnode_truncate_is_attrib and
+           test_kevent_vnode_write_again (test/vnode.c) */
         if (mask & IN_MODIFY && S_ISREG(sb.st_mode)
-            && sb.st_size < src->data.vnode.size)
+            && sb.st_size < src->data.vnode.size) {
             truncated = 1;
+            if (sb.st_size > 0)
+                fflags |= NOTE_WRITE | NOTE_EXTEND;
+        }
         vnode_snapshot(src, &sb);
     }
 

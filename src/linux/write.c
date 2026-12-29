@@ -122,7 +122,6 @@ evfilt_socket_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 {
     struct epoll_event * const ev = (struct epoll_event *) ptr;
 
-    epoll_event_dump(ev);
     kevent_int_to_64(&src->kev, dst);
     if ((ev->events & XSIM_LINUX_EPOLLRDHUP) || (ev->events & EPOLLHUP))
         dst->flags |= EV_EOF;
